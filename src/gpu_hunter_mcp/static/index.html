@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GPU Hunter for Claude on GCP (Approach B)</title>
+  <style>
+    :root {
+      --bg: #f8fafd;
+      --card: #ffffff;
+      --border: #dadce0;
+      --text: #202124;
+      --muted: #5f6368;
+      --blue: #1a73e8;
+      --green: #1e8e3e;
+      --amber: #b06000;
+      --red: #d93025;
+      --purple: #9334e6;
+      --code-bg: #1e1f22;
+      --code-text: #e8eaed;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Google Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      background: #ffffff;
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    header h1 { margin: 0; font-size: 18px; color: var(--blue); }
+    header span { font-size: 12px; color: var(--muted); }
+    .badge {
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 12px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .badge-green { background: #e6f4ea; color: var(--green); }
+    .badge-amber { background: #fef7e0; color: var(--amber); }
+    .badge-purple { background: #f3e8fd; color: var(--purple); }
+    .badge-blue { background: #e8f0fe; color: var(--blue); }
+    .layout {
+      display: grid;
+      grid-template-columns: 1.45fr 1fr;
+      gap: 16px;
+      padding: 16px 24px;
+      max-width: 1520px;
+      margin: 0 auto;
+    }
+    @media (max-width: 1100px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+    }
+    .tab-btn {
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--muted);
+      padding: 7px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .tab-btn.active {
+      background: var(--blue);
+      color: #fff;
+      border-color: var(--blue);
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+    @media (max-width: 720px) {
+      .form-grid { grid-template-columns: 1fr; }
+    }
+    label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    input, select, textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    .btn {
+      background: var(--blue);
+      color: #fff;
+      border: none;
+      padding: 9px 16px;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-secondary {
+      background: #f1f3f4;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-danger { background: var(--red); color: #fff; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      margin-top: 10px;
+    }
+    th, td {
+      border-bottom: 1px solid var(--border);
+      padding: 8px 6px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+    .diag-box {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #e8f0fe;
+      border-left: 4px solid var(--blue);
+      font-size: 13px;
+      margin-top: 12px;
+    }
+    pre {
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 10px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 6px 0 0 0;
+    }
+    .trace-panel {
+      position: sticky;
+      top: 16px;
+      max-height: calc(100vh - 96px);
+      overflow-y: auto;
+    }
+    .trace-item {
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--purple);
+      border-radius: 6px;
+      padding: 10px;
+      margin-bottom: 10px;
+      background: #faf8ff;
+    }
+    .trace-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--purple);
+    }
+    .chat-box {
+      height: 330px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      background: #fafafa;
+      margin-bottom: 10px;
+    }
+    .msg { margin-bottom: 10px; padding: 8px 12px; border-radius: 8px; font-size: 13px; line-height: 1.45; }
+    .msg-user { background: #e8f0fe; margin-left: 15%; }
+    .msg-claude { background: #ffffff; border: 1px solid var(--border); margin-right: 10%; white-space: pre-wrap; }
+    .hidden { display: none; }
+    .link-row a { color: var(--blue); text-decoration: none; margin-right: 12px; font-weight: 600; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>GPU Hunter for Claude on GCP <span class="badge badge-green">Approach B</span> <span id="user-badge" class="badge badge-purple">User: loading...</span></h1>
+      <span>Customer-Hosted MCP Server + Form Dashboard + Claude on Vertex AI + Approval Workflow</span>
+    </div>
+    <button class="btn btn-secondary" onclick="discoverTools()">Test MCP Handshake (tools/list)</button>
+  </header>
+
+  <div class="layout">
+    <!-- LEFT COLUMN: Form, Chat, Firestore History -->
+    <div>
+      <div class="card">
+        <div class="tabs">
+          <button class="tab-btn active" onclick="switchTab('form', this)">1. GPU Hunt Form</button>
+          <button class="tab-btn" onclick="switchTab('chat', this)">2. Claude on Vertex AI Chat</button>
+          <button class="tab-btn" onclick="switchTab('history', this)">3. My Proposals & Approvals</button>
+        </div>
+
+        <!-- TAB 1: FORM -->
+        <div id="tab-form">
+          <div class="form-grid">
+            <div>
+              <label>GCP Project ID</label>
+              <input id="f-project" placeholder="your-gcp-project-id" />
+            </div>
+            <div>
+              <label>GPU Type</label>
+              <select id="f-gpu">
+                <option value="nvidia-h100-80gb">NVIDIA H100 (80GB)</option>
+                <option value="nvidia-h200-141gb">NVIDIA H200 (141GB)</option>
+                <option value="nvidia-a100-80gb">NVIDIA A100 (80GB)</option>
+                <option value="nvidia-tesla-a100">NVIDIA A100 (40GB)</option>
+                <option value="nvidia-l4">NVIDIA L4 (24GB)</option>
+                <option value="nvidia-tesla-t4">NVIDIA T4 (16GB)</option>
+              </select>
+            </div>
+            <div>
+              <label>GPU Count</label>
+              <input id="f-count" type="number" min="1" value="8" />
+            </div>
+            <div>
+              <label>Consumption Model</label>
+              <select id="f-model">
+                <option value="ANY">ANY (Best Available)</option>
+                <option value="ON_DEMAND">ON_DEMAND</option>
+                <option value="SPOT">SPOT</option>
+                <option value="DWS_FLEX_START">DWS_FLEX_START</option>
+                <option value="RESERVATION">RESERVATION</option>
+              </select>
+            </div>
+            <div>
+              <label>Geo / Residency Filter</label>
+              <select id="f-geo">
+                <option value="GLOBAL">GLOBAL</option>
+                <option value="EU">EU Only (GDPR)</option>
+                <option value="US">US Only</option>
+                <option value="APAC">APAC Only</option>
+              </select>
+            </div>
+            <div>
+              <label>Training GCS Bucket Region (Opt.)</label>
+              <input id="f-bucket" placeholder="e.g. europe-west4" />
+            </div>
+          </div>
+          <div style="margin-top: 10px; display: flex; justify-content: space-between; align-items: center;">
+            <label style="display:flex; align-items:center; gap:6px; margin:0; font-size:12px;">
+              <input id="f-fallback" type="checkbox" checked style="width:auto;" />
+              Include equivalent GPU fallbacks
+            </label>
+            <button id="btn-hunt" class="btn" onclick="runHunt()">Run MCP GPU Hunt</button>
+          </div>
+
+          <div id="hunt-output" class="hidden">
+            <div id="hunt-diagnosis" class="diag-box"></div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Score</th>
+                  <th>Zone</th>
+                  <th>GPU</th>
+                  <th>Path</th>
+                  <th>Quota (OD / Spot)</th>
+                  <th>$/hr</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="hunt-rows"></tbody>
+            </table>
+            <div id="action-drawer" class="card hidden" style="margin-top:12px; background:#f8fafd;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                <strong id="drawer-title">Selected Option</strong>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <select id="drawer-kind" style="width:auto; padding:6px 8px; font-size:12px;">
+                    <option value="VM_INSTANCE">VM Instance (Spot / DWS / OD)</option>
+                    <option value="RESERVATION">Reservation (On-Demand Only)</option>
+                  </select>
+                  <button class="btn" style="background:var(--green);" onclick="proposeSelectedOption()">Propose Provisioning ($0 — Requires Approval)</button>
+                </div>
+              </div>
+              <div id="proposal-box" class="hidden" style="margin-top:10px;">
+                <label>Proposal Created (Go to Tab 3 to Accept or Decline)</label>
+                <pre id="proposal-output"></pre>
+              </div>
+              <div class="link-row" id="drawer-links" style="margin-top:8px;"></div>
+              <label style="margin-top:8px;">Ready-to-Run gcloud CLI</label>
+              <pre id="drawer-cli"></pre>
+              <label style="margin-top:8px;">Capacity Escalation JSON (Account Team)</label>
+              <pre id="drawer-gtm"></pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: CLAUDE CHAT -->
+        <div id="tab-chat" class="hidden">
+          <div style="margin-bottom:8px; display:flex; gap:8px; align-items:center;">
+            <label style="margin:0; white-space:nowrap;">Project ID:</label>
+            <input id="c-project" placeholder="your-gcp-project-id" style="max-width:220px;" />
+            <span style="font-size:11px; color:var(--muted);">Uses Claude on Vertex AI + live MCP tool calls</span>
+          </div>
+          <div id="chat-box" class="chat-box">
+            <div class="msg msg-claude">Ask me anything about GPU availability, quotas, or cross-region custom training in your GCP project. Example: "Where can I run 8x L4 or A100 GPUs in Europe right now?"</div>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <input id="chat-input" placeholder="Ask Claude to hunt GPUs via MCP..." onkeydown="if(event.key==='Enter') sendChat()" />
+            <button id="btn-chat" class="btn" onclick="sendChat()">Send</button>
+          </div>
+        </div>
+
+        <!-- TAB 3: FIRESTORE HISTORY -->
+        <div id="tab-history" class="hidden">
+          <div style="display:flex; gap:8px; margin-bottom:10px;">
+            <button class="btn btn-secondary" onclick="loadHistory()">Refresh Firestore Data</button>
+          </div>
+          <h4 style="margin:6px 0;">My Provisioning Proposals & Active Resources (Firestore: <code>reservation_requests</code>)</h4>
+          <table>
+            <thead>
+              <tr><th>Resource / Kind</th><th>Owner</th><th>GPU & Zone</th><th>Est. $/hr</th><th>Status</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="req-rows"></tbody>
+          </table>
+          <h4 style="margin:14px 0 6px;">Recent Hunt Snapshots (Firestore: <code>gpu_hunts</code>)</h4>
+          <div id="hunts-list" style="font-size:12px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT COLUMN: LIVE MCP PROTOCOL INSPECTOR -->
+    <div class="card trace-panel">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <h3 style="margin:0; font-size:15px; color:var(--purple);">Live MCP Protocol Exchange</h3>
+        <button class="btn btn-secondary" style="padding:4px 8px; font-size:11px;" onclick="clearTrace()">Clear</button>
+      </div>
+      <p style="font-size:12px; color:var(--muted); margin-top:0;">
+        Every action on the left executes real MCP JSON-RPC calls over Streamable HTTP (<code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>) and logs the exact wire payloads here.
+      </p>
+      <div id="trace-container">
+        <div style="font-size:12px; color:var(--muted);">No MCP calls yet. Click "Test MCP Handshake" or run a hunt!</div>
+      </div>
+    </div>
+  </div>
+
+<script>
+let lastHuntData = null;
+let selectedOption = null;
+let chatHistory = [];
+
+function switchTab(name, btn) {
+  ["form", "chat", "history"].forEach(t => document.getElementById("tab-" + t).classList.add("hidden"));
+  document.getElementById("tab-" + name).classList.remove("hidden");
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  btn.classList.add("active");
+  if (name === "history") loadHistory();
+}
+
+function appendTrace(traceList) {
+  if (!traceList || !traceList.length) return;
+  const container = document.getElementById("trace-container");
+  if (container.innerText.includes("No MCP calls yet")) container.innerHTML = "";
+  traceList.slice().reverse().forEach(item => {
+    const div = document.createElement("div");
+    div.className = "trace-item";
+    const title = item.tool ? `${item.method} -> ${item.tool}` : item.method;
+    div.innerHTML = `
+      <div class="trace-head">
+        <span>${title}</span>
+        <span>${item.timestamp} (${item.latency_ms} ms)</span>
+      </div>
+      <div style="font-size:11px; color:#5f6368; margin-top:3px;">Endpoint: ${item.target}</div>
+      <label style="margin-top:6px;">Request</label>
+      <pre>${JSON.stringify(item.request, null, 2)}</pre>
+      <label style="margin-top:6px;">Response</label>
+      <pre>${JSON.stringify(item.response, null, 2).slice(0, 1800)}</pre>
+    `;
+    container.prepend(div);
+  });
+}
+
+function clearTrace() {
+  document.getElementById("trace-container").innerHTML = '<div style="font-size:12px; color:var(--muted);">Cleared.</div>';
+}
+
+async function discoverTools() {
+  const res = await fetch("/api/mcp/tools");
+  const data = await res.json();
+  if (!res.ok) return alert(data.detail || "MCP handshake failed");
+  appendTrace(data.mcp_trace);
+}
+
+async function runHunt() {
+  const btn = document.getElementById("btn-hunt");
+  btn.disabled = true;
+  btn.innerText = "Hunting via MCP...";
+  try {
+    const payload = {
+      project_id: document.getElementById("f-project").value.trim(),
+      gpu_type: document.getElementById("f-gpu").value,
+      gpu_count: parseInt(document.getElementById("f-count").value, 10),
+      consumption_model: document.getElementById("f-model").value,
+      geo_constraint: document.getElementById("f-geo").value,
+      allow_fallback: document.getElementById("f-fallback").checked,
+      gcs_bucket_region: document.getElementById("f-bucket").value.trim() || null,
+    };
+    const res = await fetch("/api/hunt", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) return alert(data.detail || "Hunt failed");
+    appendTrace(data.mcp_trace);
+    renderHuntResult(data.result);
+  } finally {
+    btn.disabled = false;
+    btn.innerText = "Run MCP GPU Hunt";
+  }
+}
+
+function renderHuntResult(res) {
+  lastHuntData = res;
+  document.getElementById("hunt-output").classList.remove("hidden");
+  document.getElementById("hunt-diagnosis").innerText = res.diagnosis || "Done.";
+  const tbody = document.getElementById("hunt-rows");
+  tbody.innerHTML = "";
+  (res.top_options || []).forEach((opt, idx) => {
+    const tr = document.createElement("tr");
+    const badgeCls = opt.approval_type.startsWith("Self-Service") ? "badge-green" : "badge-amber";
+    tr.innerHTML = `
+      <td><strong>${opt.score}</strong></td>
+      <td>${opt.zone}${opt.egress_warning ? `<br><span style="color:var(--amber);font-size:10px;">⚠ ${opt.egress_warning}</span>` : ""}</td>
+      <td>${opt.gpu_display}${opt.is_fallback ? ' <span class="badge badge-blue">Fallback</span>' : ""}</td>
+      <td><span class="badge ${badgeCls}">${opt.consumption_path}</span><br><span style="font-size:10px;color:var(--muted);">${opt.approval_type}</span></td>
+      <td>OD: ${opt.quota_od_free} / Spot: ${opt.quota_spot_free}</td>
+      <td>$${opt.est_hourly_usd}</td>
+      <td><button class="btn btn-secondary" style="padding:4px 8px;font-size:11px;" onclick="selectOption(${idx})">Inspect</button></td>
+    `;
+    tbody.appendChild(tr);
+  });
+  if ((res.top_options || []).length > 0) selectOption(0);
+}
+
+function selectOption(idx) {
+  selectedOption = lastHuntData.top_options[idx];
+  const drawer = document.getElementById("action-drawer");
+  drawer.classList.remove("hidden");
+  document.getElementById("drawer-title").innerText = `${selectedOption.gpu_display} in ${selectedOption.zone} (${selectedOption.consumption_path})`;
+  document.getElementById("drawer-links").innerHTML = `
+    <a href="${selectedOption.console_links.quota_request_url}" target="_blank">↗ Quota Request Page</a>
+    <a href="${selectedOption.console_links.create_vm_url}" target="_blank">↗ Create VM Blade</a>
+    <a href="${selectedOption.console_links.stockout_logs_url}" target="_blank">↗ Cloud Logs Stockouts</a>
+  `;
+  document.getElementById("drawer-cli").innerText = selectedOption.cli_command;
+  document.getElementById("drawer-gtm").innerText = JSON.stringify(lastHuntData.gtm_escalation_json, null, 2);
+  document.getElementById("proposal-box").classList.add("hidden");
+}
+
+async function proposeSelectedOption() {
+  if (!selectedOption || !lastHuntData) return;
+  const model = selectedOption.consumption_path === "SPOT" ? "SPOT"
+    : selectedOption.consumption_path === "ON_DEMAND" ? "ON_DEMAND"
+    : "DWS_FLEX_START";
+  const kind = document.getElementById("drawer-kind").value;
+  const res = await fetch("/api/proposals", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      project_id: lastHuntData.project_id,
+      zone: selectedOption.zone,
+      gpu_type: selectedOption.gpu_type,
+      gpu_count: lastHuntData.requested.gpu_count,
+      provisioning_model: model,
+      resource_kind: kind,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) return alert(data.detail || "Proposal failed");
+  appendTrace(data.mcp_trace);
+  document.getElementById("proposal-box").classList.remove("hidden");
+  document.getElementById("proposal-output").innerText = JSON.stringify(data.result, null, 2);
+}
+
+async function approveReq(id, summary) {
+  if (!confirm(`Confirm LIVE GCP provisioning?\n\n${summary}\n\nThis will create a real billable GCP resource.`)) return;
+  const res = await fetch(`/api/requests/${id}/approve`, {method: "POST"});
+  const data = await res.json();
+  if (!res.ok) return alert(data.detail || "Approve failed");
+  appendTrace(data.mcp_trace);
+  if (data.result && data.result.approved === false) {
+    alert(`GCP rejected provisioning:\n${data.result.error}`);
+  } else {
+    alert("Provisioning submitted to GCP!");
+  }
+  loadHistory();
+}
+
+async function declineReq(id) {
+  const res = await fetch(`/api/requests/${id}/decline`, {method: "POST"});
+  const data = await res.json();
+  if (!res.ok) return alert(data.detail || "Decline failed");
+  appendTrace(data.mcp_trace);
+  loadHistory();
+}
+
+async function sendChat() {
+  const input = document.getElementById("chat-input");
+  const msg = input.value.trim();
+  if (!msg) return;
+  input.value = "";
+  const box = document.getElementById("chat-box");
+  box.innerHTML += `<div class="msg msg-user">${msg}</div>`;
+  box.scrollTop = box.scrollHeight;
+
+  const btn = document.getElementById("btn-chat");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        message: msg,
+        project_id: document.getElementById("c-project").value.trim(),
+        history: chatHistory,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      box.innerHTML += `<div class="msg msg-claude" style="border-color:var(--red);color:var(--red);">Error: ${data.detail}</div>`;
+      return;
+    }
+    appendTrace(data.mcp_trace);
+    box.innerHTML += `<div class="msg msg-claude">${data.reply}</div>`;
+    chatHistory.push({role: "user", content: msg});
+    chatHistory.push({role: "assistant", content: data.reply});
+    box.scrollTop = box.scrollHeight;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function loadHistory() {
+  const reqRes = await fetch("/api/requests");
+  const reqData = await reqRes.json();
+  if (reqData.mcp_trace) appendTrace(reqData.mcp_trace);
+  const tbody = document.getElementById("req-rows");
+  tbody.innerHTML = "";
+  (reqData.requests || []).forEach(r => {
+    const tr = document.createElement("tr");
+    const st = r.status || "PENDING";
+    const badgeCls = st === "PROVISIONED" ? "badge-green" : (st === "AWAITING_APPROVAL" ? "badge-amber" : "badge-blue");
+    const summary = `${r.resource_kind || "VM_INSTANCE"}: ${r.gpu_count}x ${r.gpu_type} in ${r.zone || r.region} (~$${r.est_hourly_usd || "?"}/hr)`;
+    let actionBtns = "";
+    if (st === "AWAITING_APPROVAL") {
+      actionBtns = `
+        <button class="btn" style="background:var(--green);padding:3px 8px;font-size:11px;margin-right:4px;" onclick="approveReq('${r.request_id}', '${summary.replace(/'/g, "")}')">Accept</button>
+        <button class="btn btn-secondary" style="padding:3px 8px;font-size:11px;margin-right:4px;" onclick="declineReq('${r.request_id}')">Decline</button>
+      `;
+    }
+    const delLabel = st === "PROVISIONED" ? "Teardown GCP & Delete" : "Delete";
+    actionBtns += `<button class="btn btn-danger" style="padding:3px 8px;font-size:11px;" onclick="deleteReq('${r.request_id}', ${st === "PROVISIONED"})">${delLabel}</button>`;
+    tr.innerHTML = `
+      <td><strong>${r.gcp_resource_name || (r.request_id || "").slice(0, 8)}</strong><br><span style="font-size:10px;color:var(--muted);">${r.resource_kind || "REQUEST"} (${r.provisioning_model || "-"})</span></td>
+      <td style="font-size:11px;">${r.owner_email || "-"}</td>
+      <td>${r.gpu_count}x ${r.gpu_type}<br><span style="font-size:10px;color:var(--muted);">${r.zone || r.region}</span></td>
+      <td>$${r.est_hourly_usd ?? "-"}</td>
+      <td><span class="badge ${badgeCls}">${st}</span>${r.error ? `<br><span style="color:var(--red);font-size:10px;">${r.error.slice(0, 80)}</span>` : ""}</td>
+      <td>${actionBtns}</td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  const huntRes = await fetch("/api/hunts");
+  const huntData = await huntRes.json();
+  if (huntData.mcp_trace) appendTrace(huntData.mcp_trace);
+  const hl = document.getElementById("hunts-list");
+  hl.innerHTML = ((huntData.result && huntData.result.hunts) || []).map(h => `
+    <div style="border-bottom:1px solid var(--border); padding:6px 0;">
+      <strong>${h.requested?.gpu_count}x ${h.requested?.gpu_type}</strong> (${h.requested?.geo_constraint}) — <em>${h.diagnosis}</em>
+    </div>
+  `).join("") || "No hunts saved yet.";
+}
+
+async function deleteReq(id, isProvisioned) {
+  if (isProvisioned && !confirm("Delete the LIVE GCP VM/Reservation and remove this request from Firestore?")) return;
+  const res = await fetch(`/api/requests/${id}`, {method: "DELETE"});
+  const data = await res.json();
+  if (!res.ok) return alert(data.detail || "Delete failed");
+  if (data.mcp_trace) appendTrace(data.mcp_trace);
+  loadHistory();
+}
+
+(async function initUser() {
+  try {
+    const res = await fetch("/api/me");
+    const data = await res.json();
+    document.getElementById("user-badge").innerText = `User: ${data.email}`;
+    if (data.default_project) {
+      document.getElementById("f-project").value = data.default_project;
+      document.getElementById("c-project").value = data.default_project;
+    }
+  } catch (_) {}
+})();
+</script>
+</body>
+</html>
