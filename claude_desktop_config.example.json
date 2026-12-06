@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "gcp-gpu-hunter": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/cloud-gtm/gcp-capacity-hunter.git",
+        "gpu-hunter-desktop"
+      ],
+      "env": {
+        "CLOUD_RUN_MCP_URL": "https://gpu-hunter-web-mcp-YOUR-HASH.europe-west1.run.app/mcp/"
+      }
+    }
+  }
+}

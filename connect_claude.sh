@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: ./connect_claude.sh <CLOUD_RUN_URL>"
+  echo "Example: ./connect_claude.sh https://gpu-hunter-web-mcp-xxxx.europe-west1.run.app"
+  exit 1
+fi
+
+BASE_URL="${1%/}"
+MCP_URL="${BASE_URL}/mcp/"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+echo "Installing local Claude Desktop bridge (gpu-hunter-desktop)..."
+if command -v uv >/dev/null 2>&1; then
+  CMD="uvx"
+  ARGS_JSON="[\"--from\", \"${SCRIPT_DIR}\", \"gpu-hunter-desktop\"]"
+else
+  python3 -m pip install --user -q -e "${SCRIPT_DIR}"
+  BIN_PATH="$(python3 -c 'import shutil; print(shutil.which("gpu-hunter-desktop") or "")')"
+  if [[ -z "$BIN_PATH" ]]; then
+    BIN_PATH="${HOME}/.local/bin/gpu-hunter-desktop"
+  fi
+  CMD="${BIN_PATH}"
+  ARGS_JSON="[]"
+fi
+
+# Detect Claude Desktop config location (macOS or Linux)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  CONFIG_FILE="${HOME}/Library/Application Support/Claude/claude_desktop_config.json"
+else
+  CONFIG_FILE="${HOME}/.config/Claude/claude_desktop_config.json"
+fi
+
+python3 - "$CONFIG_FILE" "$CMD" "$ARGS_JSON" "$MCP_URL" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+cmd = sys.argv[2]
+args = json.loads(sys.argv[3])
+mcp_url = sys.argv[4]
+
+cfg_path.parent.mkdir(parents=True, exist_ok=True)
+if cfg_path.exists():
+    shutil.copy2(cfg_path, str(cfg_path) + ".bak")
+    data = json.loads(cfg_path.read_text(encoding="utf-8") or "{}")
+else:
+    data = {}
+
+data.setdefault("mcpServers", {})["gcp-gpu-hunter"] = {
+    "command": cmd,
+    "args": args,
+    "env": {"CLOUD_RUN_MCP_URL": mcp_url},
+}
+
+cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+print(f"Updated Claude Desktop config: {cfg_path}")
+PY
+
+echo ""
+echo "Done! Restart Claude Desktop and verify 'gcp-gpu-hunter' appears under Connectors/Tools."
+echo "(Make sure 'gcloud auth login' is active on this machine.)"
