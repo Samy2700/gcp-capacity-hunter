@@ -125,13 +125,23 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
         value = var.default_user_email
       }
 
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "1Gi"
+        }
+        startup_cpu_boost = true
+      }
+
       startup_probe {
         http_get {
           path = "/healthz"
           port = 8080
         }
-        initial_delay_seconds = 3
+        initial_delay_seconds = 5
         period_seconds        = 5
+        timeout_seconds       = 3
+        failure_threshold     = 24
       }
     }
   }
