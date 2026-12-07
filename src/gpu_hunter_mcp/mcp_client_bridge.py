@@ -7,6 +7,8 @@ from typing import Any
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
+from gpu_hunter_mcp.oauth_provider import get_internal_bridge_secret
+
 
 def get_mcp_url() -> str:
     port = os.getenv("PORT", "8000")
@@ -45,8 +47,9 @@ async def list_mcp_tools(mcp_url: str | None = None) -> tuple[list[dict[str, Any
     """Connects to the MCP server, initializes session, and lists available tools with trace."""
     url = mcp_url or get_mcp_url()
     trace: list[dict[str, Any]] = []
+    headers = {"X-Internal-Bridge-Token": get_internal_bridge_secret()}
 
-    async with streamablehttp_client(url, timeout=timedelta(seconds=60)) as (read_stream, write_stream, _):
+    async with streamablehttp_client(url, headers=headers, timeout=timedelta(seconds=60)) as (read_stream, write_stream, _):
         async with ClientSession(read_stream, write_stream) as session:
             t0 = time.perf_counter()
             init_res = await session.initialize()
@@ -93,8 +96,9 @@ async def call_mcp_tool(
     trace: list[dict[str, Any]] = []
     parsed: Any = None
     tool_err: str | None = None
+    headers = {"X-Internal-Bridge-Token": get_internal_bridge_secret()}
 
-    async with streamablehttp_client(url, timeout=timedelta(seconds=60)) as (read_stream, write_stream, _):
+    async with streamablehttp_client(url, headers=headers, timeout=timedelta(seconds=60)) as (read_stream, write_stream, _):
         async with ClientSession(read_stream, write_stream) as session:
             t0 = time.perf_counter()
             init_res = await session.initialize()

@@ -1,4 +1,6 @@
 from contextlib import asynccontextmanager
+import hmac
+from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
@@ -6,12 +8,147 @@ from typing import Any
 
 from anthropic import AnthropicVertex
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from gpu_hunter_mcp.auth_context import resolve_user_email
+from gpu_hunter_mcp.auth_context import CURRENT_AUTH_EMAIL, resolve_user_email
 from gpu_hunter_mcp.mcp_client_bridge import call_mcp_tool, format_exception_chain, list_mcp_tools
 from gpu_hunter_mcp.mcp_server import mcp
+from gpu_hunter_mcp.oauth_provider import (
+    SESSION_COOKIE_NAME,
+    create_oauth_router,
+    get_external_base_url,
+    get_internal_bridge_secret,
+    is_email_allowed,
+    is_oauth_mode,
+    verify_bearer_token,
+    verify_session_cookie_value,
+)
 from gpu_hunter_mcp.schemas import ChatRequest, HuntRequest, ProposeRequestInput
+
+
+class MCPAuthAndPathMiddleware:
+    """Pure ASGI middleware handling /mcp path normalization, OAuth 2.1 Bearer enforcement, and Web UI login."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = str(scope.get("method", "GET")).upper()
+        original_path = str(scope.get("path", ""))
+
+        if (
+            method == "OPTIONS"
+            or original_path == "/healthz"
+            or original_path in ("/login", "/logout")
+            or original_path.startswith("/.well-known/")
+            or original_path.startswith("/oauth/")
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in (scope.get("headers") or [])
+        }
+
+        if original_path == "/mcp" or original_path.startswith("/mcp/"):
+            if original_path == "/mcp":
+                scope = dict(scope)
+                scope["path"] = "/mcp/"
+
+            client = scope.get("client")
+            client_host = client[0] if client else ""
+            bridge_token = headers.get("x-internal-bridge-token", "")
+            is_internal_bridge = bool(
+                client_host in ("127.0.0.1", "::1", "testclient")
+                and bridge_token
+                and hmac.compare_digest(bridge_token, get_internal_bridge_secret())
+            )
+
+            if is_internal_bridge or not is_oauth_mode():
+                await self.app(scope, receive, send)
+                return
+
+            auth_header = headers.get("authorization", "")
+            bearer_token = auth_header.split(" ", 1)[1].strip() if auth_header.lower().startswith("bearer ") else ""
+            token_info = verify_bearer_token(bearer_token) if bearer_token else None
+            if not token_info:
+                base = get_external_base_url(scope)
+                suffix = "/mcp/" if original_path.endswith("/") else "/mcp"
+                www_auth = f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource{suffix}"'
+                resp = JSONResponse(
+                    status_code=401,
+                    content={"error": "unauthorized", "error_description": "Valid Bearer token required."},
+                    headers={"WWW-Authenticate": www_auth},
+                )
+                await resp(scope, receive, send)
+                return
+
+            scope = dict(scope)
+            state = dict(scope.get("state") or {})
+            state["authenticated_email"] = token_info["email"]
+            scope["state"] = state
+            ctx_token = CURRENT_AUTH_EMAIL.set(token_info["email"])
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                CURRENT_AUTH_EMAIL.reset(ctx_token)
+            return
+
+        if not is_oauth_mode():
+            await self.app(scope, receive, send)
+            return
+
+        authenticated_email: str | None = None
+
+        cookie_header = headers.get("cookie", "")
+        if cookie_header:
+            cookie = SimpleCookie()
+            try:
+                cookie.load(cookie_header)
+                if SESSION_COOKIE_NAME in cookie:
+                    authenticated_email = verify_session_cookie_value(cookie[SESSION_COOKIE_NAME].value)
+            except Exception:
+                authenticated_email = None
+
+        if not authenticated_email:
+            iap_header = headers.get("x-goog-authenticated-user-email", "")
+            if iap_header:
+                candidate = iap_header.split(":", 1)[-1].strip().lower()
+                if is_email_allowed(candidate):
+                    authenticated_email = candidate
+
+        if not authenticated_email:
+            auth_header = headers.get("authorization", "")
+            if auth_header.lower().startswith("bearer "):
+                token_info = verify_bearer_token(auth_header.split(" ", 1)[1].strip())
+                if token_info:
+                    authenticated_email = token_info["email"]
+
+        if authenticated_email:
+            scope = dict(scope)
+            state = dict(scope.get("state") or {})
+            state["authenticated_email"] = authenticated_email
+            scope["state"] = state
+            await self.app(scope, receive, send)
+            return
+
+        if original_path.startswith("/api/"):
+            resp = JSONResponse(
+                status_code=401,
+                content={"detail": "Authentication required. Please sign in at /login."},
+            )
+            await resp(scope, receive, send)
+            return
+
+        redirect_resp = RedirectResponse(url="/login", status_code=302)
+        await redirect_resp(scope, receive, send)
 
 
 @asynccontextmanager
@@ -22,9 +159,20 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="GPU Hunter Web UI + MCP Server (Approach B)",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
+
+app.add_middleware(MCPAuthAndPathMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=["WWW-Authenticate", "Mcp-Session-Id"],
+)
+
+app.include_router(create_oauth_router())
 
 # Mount the FastMCP Streamable HTTP server directly at /mcp on the same Cloud Run port
 app.mount("/mcp", mcp.streamable_http_app())
@@ -48,6 +196,7 @@ async def api_me(request: Request) -> dict[str, str]:
     return {
         "email": resolve_user_email(request),
         "default_project": os.getenv("GOOGLE_CLOUD_PROJECT", ""),
+        "auth_mode": "oauth" if is_oauth_mode() else "iam",
     }
 
 

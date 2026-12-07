@@ -49,3 +49,22 @@ variable "enable_live_provisioning" {
   type        = bool
   default     = false
 }
+
+variable "enable_claude_ai_connector" {
+  description = "If true, exposes Cloud Run publicly with built-in OAuth 2.1 + PKCE auth so claude.ai Web, Chromebook, Desktop, and Mobile custom connectors work directly."
+  type        = bool
+  default     = false
+}
+
+variable "oauth_passcode" {
+  description = "Shared access passcode required on the /oauth/authorize and /login pages when enable_claude_ai_connector is true."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "default_user_email" {
+  description = "Optional default/prefill user email for local proxy fallback or OAuth login form."
+  type        = string
+  default     = ""
+}

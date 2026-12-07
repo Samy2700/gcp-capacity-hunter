@@ -105,6 +105,25 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
         name  = "VERTEX_CLAUDE_MODEL"
         value = var.claude_model
       }
+      env {
+        name  = "MCP_AUTH_MODE"
+        value = var.enable_claude_ai_connector ? "oauth" : "iam"
+      }
+      env {
+        name  = "MCP_OAUTH_PASSCODE"
+        value = var.oauth_passcode
+      }
+      env {
+        name = "MCP_ALLOWED_EMAILS"
+        value = join(",", [
+          for m in var.authorized_members : trimprefix(m, "user:")
+          if startswith(m, "user:")
+        ])
+      }
+      env {
+        name  = "DEFAULT_USER_EMAIL"
+        value = var.default_user_email
+      }
 
       startup_probe {
         http_get {
@@ -124,7 +143,7 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
   ]
 }
 
-# 6. Restrict Cloud Run access to authorized GCP users only
+# 6. Restrict Cloud Run access to authorized GCP users only (IAM mode)
 resource "google_cloud_run_v2_service_iam_member" "invokers" {
   for_each = toset(var.authorized_members)
   project  = var.project_id
@@ -132,4 +151,14 @@ resource "google_cloud_run_v2_service_iam_member" "invokers" {
   name     = google_cloud_run_v2_service.gpu_hunter.name
   role     = "roles/run.invoker"
   member   = each.value
+}
+
+# 6b. Optional public Cloud Run ingress when OAuth 2.1 claude.ai Custom Connector is enabled
+resource "google_cloud_run_v2_service_iam_member" "public_connector_invoker" {
+  count    = var.enable_claude_ai_connector ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.gpu_hunter.name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
 }

@@ -27,3 +27,8 @@ output "claude_code_mcp_add_command" {
   description = "Command to attach the proxied MCP server directly to Claude Code CLI."
   value       = "claude mcp add --transport http gcp-gpu-hunter http://127.0.0.1:8081/mcp"
 }
+
+output "auth_mode" {
+  description = "Active authentication mode ('oauth' for claude.ai Remote Connector + local Desktop, 'iam' for Private IAM)."
+  value       = var.enable_claude_ai_connector ? "oauth" : "iam"
+}
