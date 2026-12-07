@@ -18,7 +18,7 @@ variable "firestore_location" {
 variable "firestore_database_id" {
   description = "Firestore database ID."
   type        = string
-  default     = "(default)"
+  default     = "gpu-hunter"
 }
 
 variable "vertex_region" {

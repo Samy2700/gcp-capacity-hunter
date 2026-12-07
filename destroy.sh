@@ -10,6 +10,13 @@ REGION="${INPUT_REGION:-europe-west1}"
 
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/gpu-hunter/gpu-hunter-web-mcp:latest"
 
+GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)"
+if [[ -z "${GOOGLE_OAUTH_ACCESS_TOKEN}" ]]; then
+  echo "Error: Could not obtain gcloud access token. Run 'gcloud auth login' first."
+  exit 1
+fi
+export GOOGLE_OAUTH_ACCESS_TOKEN
+
 pushd terraform >/dev/null
 terraform destroy \
   -var="project_id=${PROJECT_ID}" \

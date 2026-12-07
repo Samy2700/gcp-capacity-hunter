@@ -61,10 +61,31 @@ TF_VARS=(
   -var="authorized_members=[\"user:${USER_EMAIL}\"]"
 )
 
+refresh_gcp_token() {
+  GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)"
+  if [[ -z "${GOOGLE_OAUTH_ACCESS_TOKEN}" ]]; then
+    echo "Error: Could not obtain gcloud access token. Run 'gcloud auth login' first."
+    exit 1
+  fi
+  export GOOGLE_OAUTH_ACCESS_TOKEN
+}
+
+tf_import_if_missing() {
+  local addr="$1"
+  local import_id="$2"
+  if ! terraform state show "$addr" >/dev/null 2>&1; then
+    terraform import "${TF_VARS[@]}" "$addr" "$import_id" >/dev/null 2>&1 || true
+  fi
+}
+
 echo ""
 echo "[Step 1/3] Initializing Terraform & creating Artifact Registry in ${PROJECT_ID}..."
+refresh_gcp_token
 pushd terraform >/dev/null
 terraform init -upgrade >/dev/null
+tf_import_if_missing \
+  "google_artifact_registry_repository.gpu_hunter_repo" \
+  "projects/${PROJECT_ID}/locations/${REGION}/repositories/gpu-hunter"
 terraform apply -auto-approve \
   -target=google_project_service.apis \
   -target=google_artifact_registry_repository.gpu_hunter_repo \
@@ -83,7 +104,17 @@ fi
 
 echo ""
 echo "[Step 3/3] Deploying Firestore, least-privilege Service Account, & Cloud Run..."
+refresh_gcp_token
 pushd terraform >/dev/null
+tf_import_if_missing \
+  "google_firestore_database.default" \
+  "projects/${PROJECT_ID}/databases/gpu-hunter"
+tf_import_if_missing \
+  "google_service_account.gpu_hunter_sa" \
+  "projects/${PROJECT_ID}/serviceAccounts/gpu-hunter-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+tf_import_if_missing \
+  "google_cloud_run_v2_service.gpu_hunter" \
+  "projects/${PROJECT_ID}/locations/${REGION}/services/gpu-hunter-web-mcp"
 if ! terraform apply -auto-approve "${TF_VARS[@]}"; then
   popd >/dev/null
   if [[ "${ENABLE_CONNECTOR}" == "true" ]]; then
