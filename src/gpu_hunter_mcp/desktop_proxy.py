@@ -18,7 +18,11 @@ _token_expiry: float = 0.0
 
 
 def _get_identity_token() -> str:
-    """Fetches and caches a GCP IAM Identity Token via gcloud for private Cloud Run auth."""
+    """Fetches and caches a Bearer token (MCP_BEARER_TOKEN or gcloud IAM Identity Token)."""
+    static_token = os.getenv("MCP_BEARER_TOKEN", "").strip()
+    if static_token:
+        return static_token
+
     global _cached_token, _token_expiry
     now = time.time()
     if _cached_token and now < _token_expiry:
@@ -98,7 +102,7 @@ async def propose_gpu_provisioning(
     gpu_count: int = 1,
     provisioning_model: Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"] = "DWS_FLEX_START",
     resource_kind: Literal["VM_INSTANCE", "RESERVATION"] = "VM_INSTANCE",
-    owner_email: str = "you@company.com",
+    owner_email: str = "",
 ) -> dict:
     """Creates an AWAITING_APPROVAL provisioning proposal in Firestore ($0 spent until accepted)."""
     return await _forward_tool(
@@ -116,25 +120,25 @@ async def propose_gpu_provisioning(
 
 
 @desktop_mcp.tool()
-async def list_my_requests(owner_email: str, limit: int = 25) -> dict:
+async def list_my_requests(owner_email: str = "", limit: int = 25) -> dict:
     """Lists GPU provisioning proposals and provisioned resources belonging to owner_email."""
     return await _forward_tool("list_my_requests", {"owner_email": owner_email, "limit": limit})
 
 
 @desktop_mcp.tool()
-async def approve_gpu_request(request_id: str, owner_email: str) -> dict:
+async def approve_gpu_request(request_id: str, owner_email: str = "") -> dict:
     """Approves an AWAITING_APPROVAL request and provisions the resource in GCP."""
     return await _forward_tool("approve_gpu_request", {"request_id": request_id, "owner_email": owner_email})
 
 
 @desktop_mcp.tool()
-async def decline_gpu_request(request_id: str, owner_email: str) -> dict:
+async def decline_gpu_request(request_id: str, owner_email: str = "") -> dict:
     """Declines an AWAITING_APPROVAL request ($0 spent)."""
     return await _forward_tool("decline_gpu_request", {"request_id": request_id, "owner_email": owner_email})
 
 
 @desktop_mcp.tool()
-async def delete_gpu_request(request_id: str, owner_email: str) -> dict:
+async def delete_gpu_request(request_id: str, owner_email: str = "") -> dict:
     """Deletes a request and tears down any live GCP VM or Reservation first."""
     return await _forward_tool("delete_gpu_request", {"request_id": request_id, "owner_email": owner_email})
 
