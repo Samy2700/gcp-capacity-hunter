@@ -50,6 +50,55 @@ else
 fi
 
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/gpu-hunter/gpu-hunter-web-mcp:latest"
+
+if [[ "${ENABLE_LIVE}" == "true" ]]; then
+  SA_ROLES_DESC="roles/compute.viewer, roles/logging.viewer, roles/datastore.user, roles/aiplatform.user, roles/compute.instanceAdmin.v1"
+else
+  SA_ROLES_DESC="roles/compute.viewer, roles/logging.viewer, roles/datastore.user, roles/aiplatform.user (Strict Read-Only)"
+fi
+
+if [[ "${ENABLE_CONNECTOR}" == "true" ]]; then
+  ACCESS_DESC="OAuth 2.1 + PKCE public HTTPS endpoint (invoker_iam_disabled=true; restricted to ${USER_EMAIL} + passcode)"
+else
+  ACCESS_DESC="Strict Private Cloud Run IAM (roles/run.invoker granted only to user:${USER_EMAIL})"
+fi
+
+echo ""
+echo "========================================================"
+echo "  Pre-Flight Summary & Consent Check (No Changes Yet)"
+echo "========================================================"
+echo "  Target Project:    ${PROJECT_ID}"
+echo "  Region:            ${REGION}"
+echo "  Authorized User:   ${USER_EMAIL}"
+echo ""
+echo "  10 GCP APIs to be enabled in '${PROJECT_ID}':"
+echo "    - cloudresourcemanager.googleapis.com  (project & IAM policy reads)"
+echo "    - serviceusage.googleapis.com          (check/enable required APIs)"
+echo "    - compute.googleapis.com               (inspect GPU zones, quotas, reservations)"
+echo "    - logging.googleapis.com               (read ZONE_RESOURCE_POOL_EXHAUSTED logs)"
+echo "    - firestore.googleapis.com             (isolated 'gpu-hunter' DB for hunts & approvals)"
+echo "    - aiplatform.googleapis.com            (Vertex AI Claude chat in Web UI Tab 2)"
+echo "    - run.googleapis.com                   (host Cloud Run Web UI & /mcp endpoint)"
+echo "    - iam.googleapis.com                   (create least-privilege gpu-hunter-sa)"
+echo "    - artifactregistry.googleapis.com      (store project-owned container image)"
+echo "    - cloudbuild.googleapis.com            (optional remote container build if needed)"
+echo ""
+echo "  GCP Resources to be created/updated:"
+echo "    - Artifact Registry repo:  gpu-hunter (${REGION})"
+echo "    - Firestore Native DB:     gpu-hunter (isolated from '(default)')"
+echo "    - Service Account:         gpu-hunter-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+echo "    - Service Account Roles:   ${SA_ROLES_DESC}"
+echo "    - Cloud Run v2 Service:    gpu-hunter-web-mcp"
+echo "    - Access Mode:             ${ACCESS_DESC}"
+echo ""
+echo "  Note: Terraform will also show its exact diff and ask you to type 'yes' before applying."
+echo "========================================================"
+read -rp "Do you approve enabling these 10 APIs and deploying these resources into '${PROJECT_ID}'? (y/N): " CONFIRM_DEPLOY
+if [[ "${CONFIRM_DEPLOY,,}" != "y" && "${CONFIRM_DEPLOY,,}" != "yes" ]]; then
+  echo "Aborted. No APIs were enabled and no resources were created."
+  exit 0
+fi
+
 TF_VARS=(
   -var="project_id=${PROJECT_ID}"
   -var="region=${REGION}"
@@ -78,15 +127,25 @@ tf_import_if_missing() {
   fi
 }
 
+run_cloud_build_with_consent() {
+  read -rp "Submit container build to Cloud Build inside '${PROJECT_ID}'? (y/N): " CONFIRM_CLOUDBUILD
+  if [[ "${CONFIRM_CLOUDBUILD,,}" != "y" && "${CONFIRM_CLOUDBUILD,,}" != "yes" ]]; then
+    echo "Aborted Cloud Build. Build & push '${IMAGE_URI}' manually, then re-run ./deploy.sh."
+    exit 1
+  fi
+  gcloud builds submit --project "${PROJECT_ID}" --tag "${IMAGE_URI}" .
+}
+
 echo ""
-echo "[Step 1/3] Initializing Terraform & creating Artifact Registry in ${PROJECT_ID}..."
+echo "[Step 1/3] Enabling bootstrap APIs & creating Artifact Registry in ${PROJECT_ID}..."
+gcloud services enable cloudresourcemanager.googleapis.com serviceusage.googleapis.com --project="${PROJECT_ID}"
 refresh_gcp_token
 pushd terraform >/dev/null
 terraform init -upgrade >/dev/null
 tf_import_if_missing \
   "google_artifact_registry_repository.gpu_hunter_repo" \
   "projects/${PROJECT_ID}/locations/${REGION}/repositories/gpu-hunter"
-terraform apply -auto-approve \
+terraform apply \
   -target=google_project_service.apis \
   -target=google_artifact_registry_repository.gpu_hunter_repo \
   "${TF_VARS[@]}"
@@ -96,10 +155,14 @@ echo ""
 echo "[Step 2/3] Building & pushing container image inside your project..."
 if command -v docker >/dev/null 2>&1; then
   gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-  docker build -t "${IMAGE_URI}" .
-  docker push "${IMAGE_URI}"
+  if ! (docker build -t "${IMAGE_URI}" . && docker push "${IMAGE_URI}"); then
+    echo ""
+    echo "Local docker push failed (this can happen in Cloud Shell)."
+    run_cloud_build_with_consent
+  fi
 else
-  gcloud builds submit --project "${PROJECT_ID}" --tag "${IMAGE_URI}" .
+  echo "Local docker CLI not found."
+  run_cloud_build_with_consent
 fi
 
 echo ""
@@ -115,12 +178,13 @@ tf_import_if_missing \
 tf_import_if_missing \
   "google_cloud_run_v2_service.gpu_hunter" \
   "projects/${PROJECT_ID}/locations/${REGION}/services/gpu-hunter-web-mcp"
-if ! terraform apply -auto-approve "${TF_VARS[@]}"; then
+if ! terraform apply "${TF_VARS[@]}"; then
   popd >/dev/null
   if [[ "${ENABLE_CONNECTOR}" == "true" ]]; then
     echo ""
-    echo "Tip: If Terraform failed adding 'allUsers' due to an organization policy (constraints/iam.allowedPolicyMemberDomains),"
-    echo "re-run ./deploy.sh and answer 'N' to step 5 for Strict Private IAM mode, or deploy to a project without that restriction."
+    echo "Tip: If Terraform failed disabling the Cloud Run Invoker IAM check due to an organization policy"
+    echo "(constraints/run.managed.requireInvokerIam), re-run ./deploy.sh and answer 'N' to step 5 for"
+    echo "Strict Private IAM mode, or deploy to a project without that restriction."
   fi
   exit 1
 fi
