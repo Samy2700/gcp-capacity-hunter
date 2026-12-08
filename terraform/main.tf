@@ -66,10 +66,11 @@ resource "google_project_iam_member" "sa_roles" {
 
 # 5. Deploy private Cloud Run service (Web UI + /mcp Streamable HTTP endpoint)
 resource "google_cloud_run_v2_service" "gpu_hunter" {
-  project  = var.project_id
-  name     = "gpu-hunter-web-mcp"
-  location = var.region
-  ingress  = "INGRESS_TRAFFIC_ALL"
+  project              = var.project_id
+  name                 = "gpu-hunter-web-mcp"
+  location             = var.region
+  ingress              = "INGRESS_TRAFFIC_ALL"
+  invoker_iam_disabled = var.enable_claude_ai_connector
 
   template {
     service_account = google_service_account.gpu_hunter_sa.email
@@ -161,14 +162,4 @@ resource "google_cloud_run_v2_service_iam_member" "invokers" {
   name     = google_cloud_run_v2_service.gpu_hunter.name
   role     = "roles/run.invoker"
   member   = each.value
-}
-
-# 6b. Optional public Cloud Run ingress when OAuth 2.1 claude.ai Custom Connector is enabled
-resource "google_cloud_run_v2_service_iam_member" "public_connector_invoker" {
-  count    = var.enable_claude_ai_connector ? 1 : 0
-  project  = var.project_id
-  location = var.region
-  name     = google_cloud_run_v2_service.gpu_hunter.name
-  role     = "roles/run.invoker"
-  member   = "allUsers"
 }
