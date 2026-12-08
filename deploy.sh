@@ -2,29 +2,325 @@
 set -euo pipefail
 
 echo "========================================================"
-echo "  GPU Hunter for Claude on GCP — Approach B Installer"
+echo "  Capacity Hunter — GCP Installer"
 echo "  100% inside your GCP project. Zero external data flow."
 echo "========================================================"
 echo ""
 
-DEFAULT_PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
-DEFAULT_USER="$(gcloud config get-value account 2>/dev/null || true)"
+is_yes() {
+  local lower
+  lower="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  [[ "$lower" == "y" || "$lower" == "yes" ]]
+}
 
-read -rp "1) Target GCP Project ID [${DEFAULT_PROJECT}]: " INPUT_PROJECT
-PROJECT_ID="${INPUT_PROJECT:-$DEFAULT_PROJECT}"
+select_from_menu() {
+  local prompt="$1"
+  local default_val="$2"
+  local options_text="$3"
+
+  # Non-interactive / piped fallback (stdout is a pipe inside $(), so test stdin + /dev/tty)
+  if ! [[ -t 0 ]] || ! (: </dev/tty) 2>/dev/null; then
+    local raw_input=""
+    read -rp "${prompt} [${default_val}]: " raw_input
+    printf '%s' "${raw_input:-$default_val}"
+    return
+  fi
+
+  # If there are no options besides manual, prompt directly
+  local non_manual_count
+  non_manual_count="$(printf '%s\n' "$options_text" | grep -cvE '^(__MANUAL__|$)' || true)"
+  if [[ "$non_manual_count" -eq 0 ]]; then
+    local manual_input=""
+    read -rp "${prompt} [${default_val}]: " manual_input </dev/tty
+    printf '%s' "${manual_input:-$default_val}"
+    return
+  fi
+
+  local selected
+  selected="$(python3 - "$prompt" "$options_text" <<'PY'
+import os
+import select
+import shutil
+import sys
+import termios
+import tty
+
+prompt = sys.argv[1]
+raw_lines = [line for line in sys.argv[2].splitlines() if line.strip()]
+items = []
+for line in raw_lines:
+    if "\t" in line:
+        val, label = line.split("\t", 1)
+    else:
+        val, label = line, line
+    items.append((val.strip(), label.strip()))
+
+tty_r = open("/dev/tty", "rb", buffering=0)
+tty_w = open("/dev/tty", "w", encoding="utf-8", buffering=1)
+fd = tty_r.fileno()
+old_attrs = termios.tcgetattr(fd)
+cols = shutil.get_terminal_size((80, 24)).columns
+max_label_len = max(20, cols - 6)
+
+MAX_VISIBLE = 10
+idx = 0
+scroll = 0
+has_scroll = len(items) > MAX_VISIBLE
+visible_rows = min(len(items), MAX_VISIBLE)
+drawn_lines = visible_rows + (1 if has_scroll else 0)
+
+
+def fit(text: str) -> str:
+    if len(text) <= max_label_len:
+        return text
+    return text[: max_label_len - 3] + "..."
+
+
+def read_key() -> str:
+    b = os.read(fd, 1)
+    if b in (b"\r", b"\n"):
+        return "ENTER"
+    if b == b"\x03":
+        return "SIGINT"
+    if b == b"k":
+        return "UP"
+    if b == b"j":
+        return "DOWN"
+    if b == b"\x1b":
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if not r:
+            return "ESC"
+        b2 = os.read(fd, 1)
+        if b2 in (b"[", b"O"):
+            r2, _, _ = select.select([fd], [], [], 0.05)
+            if not r2:
+                return "ESC"
+            b3 = os.read(fd, 1)
+            if b3 == b"A":
+                return "UP"
+            if b3 == b"B":
+                return "DOWN"
+    return ""
+
+
+def render(first: bool = False) -> None:
+    global scroll
+    if idx < scroll:
+        scroll = idx
+    elif idx >= scroll + visible_rows:
+        scroll = idx - visible_rows + 1
+
+    if not first:
+        tty_w.write(f"\033[{drawn_lines}A")
+
+    for row in range(visible_rows):
+        i = scroll + row
+        _, label = items[i]
+        shown = fit(label)
+        tty_w.write("\r\033[2K")
+        if i == idx:
+            tty_w.write(f"  \033[1;36m> {shown}\033[0m\n")
+        else:
+            tty_w.write(f"    {shown}\n")
+
+    if has_scroll:
+        tty_w.write("\r\033[2K")
+        tty_w.write(f"  \033[2m({idx + 1}/{len(items)} — use ↑/↓ arrows, Enter to select)\033[0m\n")
+
+
+try:
+    header = fit(f"{prompt} (↑/↓ arrows, Enter to confirm)")
+    tty_w.write(f"\033[1m{header}\033[0m\n")
+    tty_w.write("\033[?25l")
+    tty.setcbreak(fd)
+    render(first=True)
+    while True:
+        key = read_key()
+        if key == "UP":
+            idx = (idx - 1) % len(items)
+            render()
+        elif key == "DOWN":
+            idx = (idx + 1) % len(items)
+            render()
+        elif key == "ENTER":
+            break
+        elif key == "SIGINT":
+            raise KeyboardInterrupt
+
+    tty_w.write(f"\033[{drawn_lines + 1}A\r\033[J")
+    val, _ = items[idx]
+    if val != "__MANUAL__":
+        tty_w.write(f"{prompt}: \033[36m{val}\033[0m\n")
+except KeyboardInterrupt:
+    tty_w.write(f"\033[{drawn_lines + 1}A\r\033[J\033[?25h")
+    termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    sys.exit(130)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    tty_w.write("\033[?25h")
+    tty_r.close()
+    tty_w.close()
+
+print(items[idx][0])
+PY
+)"
+
+  if [[ "$selected" == "__MANUAL__" ]]; then
+    local manual_val=""
+    read -rp "${prompt} [${default_val}]: " manual_val </dev/tty
+    printf '%s' "${manual_val:-$default_val}"
+  else
+    printf '%s' "$selected"
+  fi
+}
+
+echo "Detecting your GCP projects, regions, and accounts..." >&2
+
+DEFAULT_PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
+RAW_PROJECTS="$(gcloud projects list --filter="lifecycleState:ACTIVE" --sort-by=projectId --format="value(projectId,name)" 2>/dev/null || true)"
+PROJECT_OPTIONS="$(python3 - "$DEFAULT_PROJECT" "$RAW_PROJECTS" <<'PY'
+import sys
+
+default_p = sys.argv[1].strip()
+raw = sys.argv[2]
+entries = []
+seen = set()
+
+def add_entry(pid: str, name: str = "", tag: str = "") -> None:
+    if not pid or pid in seen:
+        return
+    seen.add(pid)
+    label = pid
+    if name and name != pid:
+        label = f"{pid} ({name})"
+    if tag:
+        label = f"{label}  [{tag}]"
+    entries.append(f"{pid}\t{label}")
+
+parsed = []
+for line in raw.splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("\t", 1)
+    pid = parts[0].strip()
+    pname = parts[1].strip() if len(parts) > 1 else ""
+    parsed.append((pid, pname))
+
+if default_p:
+    match_name = next((n for p, n in parsed if p == default_p), "")
+    add_entry(default_p, match_name, "current")
+
+for pid, pname in parsed:
+    add_entry(pid, pname)
+
+entries.append("__MANUAL__\tEnter project ID manually...")
+print("\n".join(entries))
+PY
+)"
+
+PROJECT_ID="$(select_from_menu "1) Target GCP Project" "$DEFAULT_PROJECT" "$PROJECT_OPTIONS")"
 if [[ -z "$PROJECT_ID" ]]; then
   echo "Error: GCP Project ID is required."
   exit 1
 fi
 
-read -rp "2) GCP Region [europe-west1]: " INPUT_REGION
-REGION="${INPUT_REGION:-europe-west1}"
+DEFAULT_REGION="$(gcloud config get-value run/region 2>/dev/null || true)"
+if [[ -z "$DEFAULT_REGION" ]]; then
+  DEFAULT_REGION="$(gcloud config get-value compute/region 2>/dev/null || true)"
+fi
+DEFAULT_REGION="${DEFAULT_REGION:-europe-west1}"
 
-read -rp "3) Authorized user email [${DEFAULT_USER}]: " INPUT_USER
-USER_EMAIL="${INPUT_USER:-$DEFAULT_USER}"
+REGION_OPTIONS="$(python3 - "$DEFAULT_REGION" <<'PY'
+import sys
+
+default_r = sys.argv[1].strip() or "europe-west1"
+curated = [
+    ("europe-west1", "Europe - Belgium"),
+    ("europe-west4", "Europe - Netherlands"),
+    ("europe-west2", "Europe - London"),
+    ("europe-west3", "Europe - Frankfurt"),
+    ("us-central1", "US - Iowa"),
+    ("us-east1", "US - South Carolina"),
+    ("us-east4", "US - Northern Virginia"),
+    ("us-west1", "US - Oregon"),
+    ("asia-east1", "APAC - Taiwan"),
+    ("asia-northeast1", "APAC - Tokyo"),
+    ("asia-southeast1", "APAC - Singapore"),
+]
+desc_map = dict(curated)
+entries = []
+seen = set()
+
+def add_reg(r: str, tag: str = "") -> None:
+    if not r or r in seen:
+        return
+    seen.add(r)
+    desc = desc_map.get(r, "")
+    label = f"{r} ({desc})" if desc else r
+    if tag:
+        label = f"{label}  [{tag}]"
+    entries.append(f"{r}\t{label}")
+
+add_reg(default_r, "default/current")
+for reg, _ in curated:
+    add_reg(reg)
+entries.append("__MANUAL__\tEnter region manually...")
+print("\n".join(entries))
+PY
+)"
+
+REGION="$(select_from_menu "2) GCP Region" "$DEFAULT_REGION" "$REGION_OPTIONS")"
+REGION="${REGION:-$DEFAULT_REGION}"
+
+DEFAULT_USER="$(gcloud config get-value account 2>/dev/null || true)"
+RAW_ACCOUNTS="$(gcloud auth list --format="value(account,status)" 2>/dev/null || true)"
+USER_OPTIONS="$(python3 - "$DEFAULT_USER" "$RAW_ACCOUNTS" <<'PY'
+import sys
+
+default_u = sys.argv[1].strip()
+raw = sys.argv[2]
+entries = []
+seen = set()
+
+def add_acct(email: str, tag: str = "") -> None:
+    if not email or email in seen:
+        return
+    seen.add(email)
+    label = f"{email}  [{tag}]" if tag else email
+    entries.append(f"{email}\t{label}")
+
+parsed = []
+for line in raw.splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("\t", 1)
+    acct = parts[0].strip()
+    status = parts[1].strip() if len(parts) > 1 else ""
+    parsed.append((acct, status))
+
+for acct, status in parsed:
+    if status == "ACTIVE" or (default_u and acct == default_u):
+        add_acct(acct, "active")
+
+if default_u:
+    add_acct(default_u, "active")
+
+for acct, _ in parsed:
+    add_acct(acct)
+
+entries.append("__MANUAL__\tEnter email manually...")
+print("\n".join(entries))
+PY
+)"
+
+USER_EMAIL="$(select_from_menu "3) Authorized user email" "$DEFAULT_USER" "$USER_OPTIONS")"
+if [[ -z "$USER_EMAIL" ]]; then
+  echo "Error: Authorized user email is required."
+  exit 1
+fi
 
 read -rp "4) Enable live VM/Reservation provisioning? (y/N — default N = Read-Only): " INPUT_LIVE
-if [[ "${INPUT_LIVE,,}" == "y" || "${INPUT_LIVE,,}" == "yes" ]]; then
+if is_yes "$INPUT_LIVE"; then
   ENABLE_LIVE="true"
   echo "   -> Mode: LIVE PROVISIONING ENABLED (requires Accept in UI before spending)"
 else
@@ -34,7 +330,7 @@ fi
 
 read -rp "5) Enable claude.ai Web/Desktop/Mobile Custom Connector (OAuth 2.1)? (y/N — default N = Strict Private IAM): " INPUT_CONNECTOR
 OAUTH_PASSCODE=""
-if [[ "${INPUT_CONNECTOR,,}" == "y" || "${INPUT_CONNECTOR,,}" == "yes" ]]; then
+if is_yes "$INPUT_CONNECTOR"; then
   ENABLE_CONNECTOR="true"
   read -rsp "   Connector Access Code (press Enter to auto-generate): " INPUT_PASSCODE
   echo ""
@@ -94,7 +390,7 @@ echo ""
 echo "  Note: Terraform will also show its exact diff and ask you to type 'yes' before applying."
 echo "========================================================"
 read -rp "Do you approve enabling these 10 APIs and deploying these resources into '${PROJECT_ID}'? (y/N): " CONFIRM_DEPLOY
-if [[ "${CONFIRM_DEPLOY,,}" != "y" && "${CONFIRM_DEPLOY,,}" != "yes" ]]; then
+if ! is_yes "$CONFIRM_DEPLOY"; then
   echo "Aborted. No APIs were enabled and no resources were created."
   exit 0
 fi
@@ -129,7 +425,7 @@ tf_import_if_missing() {
 
 run_cloud_build_with_consent() {
   read -rp "Submit container build to Cloud Build inside '${PROJECT_ID}'? (y/N): " CONFIRM_CLOUDBUILD
-  if [[ "${CONFIRM_CLOUDBUILD,,}" != "y" && "${CONFIRM_CLOUDBUILD,,}" != "yes" ]]; then
+  if ! is_yes "$CONFIRM_CLOUDBUILD"; then
     echo "Aborted Cloud Build. Build & push '${IMAGE_URI}' manually, then re-run ./deploy.sh."
     exit 1
   fi
