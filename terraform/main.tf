@@ -39,10 +39,12 @@ resource "google_artifact_registry_repository" "gpu_hunter_repo" {
 
 # 2. Create Firestore Native database
 resource "google_firestore_database" "default" {
-  project     = var.project_id
-  name        = var.firestore_database_id
-  location_id = var.firestore_location
-  type        = "FIRESTORE_NATIVE"
+  project                 = var.project_id
+  name                    = var.firestore_database_id
+  location_id             = var.firestore_location
+  type                    = "FIRESTORE_NATIVE"
+  delete_protection_state = "DELETE_PROTECTION_DISABLED"
+  deletion_policy         = "DELETE"
 
   depends_on = [google_project_service.apis]
 }
@@ -71,6 +73,7 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
   location             = var.region
   ingress              = "INGRESS_TRAFFIC_ALL"
   invoker_iam_disabled = var.enable_claude_ai_connector
+  deletion_protection  = false
 
   template {
     service_account = google_service_account.gpu_hunter_sa.email
