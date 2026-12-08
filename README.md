@@ -1,4 +1,4 @@
-# GPU Hunter for Claude on GCP (Approach B — Self-Hosted)
+# Capacity Hunter
 
 Discover available GCP GPUs, check regional On-Demand & Spot quotas, and manage approval-gated provisioning — **100% inside your own GCP project**.
 
@@ -25,7 +25,7 @@ Needed only for the built-in Tab 2 Web Chat: open **Vertex AI $\rightarrow$ Mode
 ```bash
 ./deploy.sh
 ```
-This creates your Artifact Registry repo, builds the container, sets up Firestore + a least-privilege Service Account, and deploys Cloud Run.
+The installer auto-detects your active GCP projects, regions, and `gcloud` accounts with arrow-key selection, asks for explicit pre-flight approval before enabling APIs, and deploys Artifact Registry, an isolated `gpu-hunter` Firestore database, a least-privilege Service Account, and Cloud Run.
 
 ### 3. Connect & Use
 - **Option A — `claude.ai` Remote Custom Connector (Web, Chromebook, Desktop, Mobile):**
