@@ -1,0 +1,363 @@
+swagger: "2.0"
+info:
+  title: capacity-hunter-mcp-gateway
+  description: Governed HTTPS API Gateway for Capacity Hunter (Private IAM Cloud Run + OAuth 2.1 / Corporate OIDC SSO)
+  version: "1.0.0"
+schemes:
+  - https
+x-google-allow: configured
+x-google-backend:
+  address: ${cloud_run_url}
+  jwt_audience: ${cloud_run_url}
+  path_translation: APPEND_PATH_TO_ADDRESS
+  deadline: 120.0
+paths:
+  /healthz:
+    get:
+      summary: Health check
+      operationId: healthz
+      responses:
+        "200":
+          description: OK
+  /.well-known/oauth-protected-resource:
+    get:
+      summary: OAuth Protected Resource Metadata (RFC 9728)
+      operationId: oauthProtectedResourceRoot
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: oauthProtectedResourceRootOptions
+      responses:
+        "200":
+          description: OK
+  /.well-known/oauth-protected-resource/mcp:
+    get:
+      summary: OAuth Protected Resource Metadata for /mcp
+      operationId: oauthProtectedResourceMcp
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: oauthProtectedResourceMcpOptions
+      responses:
+        "200":
+          description: OK
+  /.well-known/oauth-authorization-server:
+    get:
+      summary: OAuth Authorization Server Metadata (RFC 8414)
+      operationId: oauthAuthorizationServer
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: oauthAuthorizationServerOptions
+      responses:
+        "200":
+          description: OK
+  /.well-known/openid-configuration:
+    get:
+      summary: OpenID Configuration discovery alias
+      operationId: openidConfiguration
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: openidConfigurationOptions
+      responses:
+        "200":
+          description: OK
+  /oauth/register:
+    post:
+      summary: Dynamic Client Registration (RFC 7591)
+      operationId: oauthRegister
+      responses:
+        "201":
+          description: Created
+    options:
+      summary: CORS preflight
+      operationId: oauthRegisterOptions
+      responses:
+        "200":
+          description: OK
+  /oauth/authorize:
+    get:
+      summary: OAuth 2.1 Authorization & Consent Screen
+      operationId: oauthAuthorizeGet
+      responses:
+        "200":
+          description: OK
+    post:
+      summary: OAuth 2.1 Authorization Submission
+      operationId: oauthAuthorizePost
+      responses:
+        "302":
+          description: Redirect
+    options:
+      summary: CORS preflight
+      operationId: oauthAuthorizeOptions
+      responses:
+        "200":
+          description: OK
+  /oauth/idp/callback:
+    get:
+      summary: Upstream Corporate OIDC SSO Callback
+      operationId: oauthIdpCallback
+      responses:
+        "302":
+          description: Redirect
+  /oauth/token:
+    post:
+      summary: OAuth 2.1 Token & Refresh Token Exchange
+      operationId: oauthToken
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: oauthTokenOptions
+      responses:
+        "200":
+          description: OK
+  /oauth/revoke:
+    post:
+      summary: OAuth 2.0 Token Revocation (RFC 7009)
+      operationId: oauthRevoke
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: oauthRevokeOptions
+      responses:
+        "200":
+          description: OK
+  /mcp:
+    get:
+      summary: MCP Streamable HTTP GET
+      operationId: mcpGet
+      responses:
+        "200":
+          description: OK
+    post:
+      summary: MCP Streamable HTTP JSON-RPC
+      operationId: mcpPost
+      responses:
+        "200":
+          description: OK
+    delete:
+      summary: MCP Streamable HTTP Session Close
+      operationId: mcpDelete
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: MCP CORS preflight
+      operationId: mcpOptions
+      responses:
+        "200":
+          description: OK
+  /:
+    get:
+      summary: Web UI Dashboard
+      operationId: webUiRoot
+      responses:
+        "200":
+          description: OK
+  /login:
+    get:
+      summary: Web UI Sign-In
+      operationId: loginGet
+      responses:
+        "200":
+          description: OK
+    post:
+      summary: Web UI Sign-In Submit
+      operationId: loginPost
+      responses:
+        "303":
+          description: Redirect
+  /logout:
+    post:
+      summary: Web UI Sign-Out
+      operationId: logoutPost
+      responses:
+        "303":
+          description: Redirect
+  /api/me:
+    get:
+      summary: Authenticated User Info
+      operationId: apiMe
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiMeOptions
+      responses:
+        "200":
+          description: OK
+  /api/mcp/tools:
+    get:
+      summary: List MCP Tools
+      operationId: apiMcpTools
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiMcpToolsOptions
+      responses:
+        "200":
+          description: OK
+  /api/hunt:
+    post:
+      summary: Run GPU Capacity Hunt
+      operationId: apiHunt
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiHuntOptions
+      responses:
+        "200":
+          description: OK
+  /api/calendar-check:
+    post:
+      summary: Check GCP Calendar Mode Future Availability
+      operationId: apiCalendarCheck
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiCalendarCheckOptions
+      responses:
+        "200":
+          description: OK
+  /api/hunts:
+    get:
+      summary: List Recent Hunts
+      operationId: apiHunts
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiHuntsOptions
+      responses:
+        "200":
+          description: OK
+  /api/requests:
+    get:
+      summary: List User Provisioning Proposals
+      operationId: apiRequests
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiRequestsOptions
+      responses:
+        "200":
+          description: OK
+  /api/proposals:
+    post:
+      summary: Create Provisioning Proposal
+      operationId: apiProposals
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiProposalsOptions
+      responses:
+        "200":
+          description: OK
+  /api/requests/{request_id}/approve:
+    post:
+      summary: Approve Provisioning Proposal
+      operationId: apiRequestApprove
+      parameters:
+        - name: request_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiRequestApproveOptions
+      parameters:
+        - name: request_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+  /api/requests/{request_id}/decline:
+    post:
+      summary: Decline Provisioning Proposal
+      operationId: apiRequestDecline
+      parameters:
+        - name: request_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiRequestDeclineOptions
+      parameters:
+        - name: request_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+  /api/requests/{request_id}:
+    delete:
+      summary: Delete Provisioning Proposal
+      operationId: apiRequestDelete
+      parameters:
+        - name: request_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiRequestDeleteOptions
+      parameters:
+        - name: request_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+  /api/chat:
+    post:
+      summary: Vertex AI Claude Chat Proxy
+      operationId: apiChat
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiChatOptions
+      responses:
+        "200":
+          description: OK

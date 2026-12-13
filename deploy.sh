@@ -1,8 +1,93 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ACCESS_MODE="api_gateway"
+USE_SSO="false"
+ROTATE_CODE="false"
+SHOW_INFO="false"
+STEP_BY_STEP="false"
+ENABLE_VERTEX_CHAT="false"
+ALLOW_CHAT_APPROVAL="true"
+USERS_ARG=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --show-info)
+      SHOW_INFO="true"
+      shift
+      ;;
+    --rotate-code)
+      ROTATE_CODE="true"
+      shift
+      ;;
+    --users)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --users requires a comma-separated list of emails (e.g., --users 'alice@co.com,bob@co.com')"
+        exit 1
+      fi
+      USERS_ARG="$2"
+      shift 2
+      ;;
+    --users=*)
+      USERS_ARG="${1#*=}"
+      shift
+      ;;
+    --iam)
+      ACCESS_MODE="iam"
+      shift
+      ;;
+    --direct)
+      ACCESS_MODE="direct_oauth"
+      shift
+      ;;
+    --sso)
+      USE_SSO="true"
+      shift
+      ;;
+    --with-vertex-chat)
+      ENABLE_VERTEX_CHAT="true"
+      shift
+      ;;
+    --web-ui-approval-only)
+      ALLOW_CHAT_APPROVAL="false"
+      shift
+      ;;
+    --step-by-step)
+      STEP_BY_STEP="true"
+      shift
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: ./deploy.sh [options]
+
+Default (no flags):
+  Deploys Private IAM Cloud Run + Governed HTTPS API Gateway + Secret Manager
+  and generates a working https://.../mcp URL + Connector Access Code for Claude
+  and Gemini CLI (4 simple prompts, single Pre-Flight Consent Gate).
+
+Optional flags:
+  --show-info             Display existing Remote MCP URL, Web UI URL & Access Code
+  --rotate-code           Generate a fresh 24-character Connector Access Code
+  --users "a@co,b@co"     Authorize multiple comma-separated team emails
+  --sso                   Configure Corporate OIDC SSO (Google Workspace / Okta / Entra)
+  --with-vertex-chat      Opt in to Web UI Tab 2 Vertex AI Chat (enables aiplatform.googleapis.com)
+  --web-ui-approval-only  Lock live spend approvals to Web Dashboard clicks only (disables chat approval)
+  --iam                   Deploy Strict Private IAM only (zero public HTTPS endpoint)
+  --direct                Deploy Direct Cloud Run OAuth 2.1 (skip API Gateway)
+  --step-by-step          Pause for manual 'yes' confirmation on every Terraform & Cloud Build step
+  -h, --help              Show this help message
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1 (run './deploy.sh --help' for usage)"
+      exit 1
+      ;;
+  esac
+done
+
 echo "========================================================"
-echo "  Capacity Hunter — GCP Installer"
+echo "  Capacity Hunter v1.0 — GCP Installer"
 echo "  100% inside your GCP project. Zero external data flow."
 echo "========================================================"
 echo ""
@@ -174,6 +259,12 @@ PY
   fi
 }
 
+read_secret_value() {
+  local project="$1"
+  local secret_id="$2"
+  gcloud secrets versions access latest --secret="${secret_id}" --project="${project}" --quiet 2>/dev/null || true
+}
+
 echo "Detecting your GCP projects, regions, and accounts..." >&2
 
 DEFAULT_PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
@@ -272,9 +363,83 @@ PY
 REGION="$(select_from_menu "2) GCP Region" "$DEFAULT_REGION" "$REGION_OPTIONS")"
 REGION="${REGION:-$DEFAULT_REGION}"
 
+if [[ "${SHOW_INFO}" == "true" ]]; then
+  CR_JSON="$(gcloud run services describe gpu-hunter-web-mcp --project="${PROJECT_ID}" --region="${REGION}" --format="json" --quiet 2>/dev/null || true)"
+  if [[ -z "${CR_JSON}" ]]; then
+    echo ""
+    echo "No deployed 'gpu-hunter-web-mcp' service found in project '${PROJECT_ID}' (${REGION})."
+    echo "Run './deploy.sh' to deploy Capacity Hunter."
+    exit 1
+  fi
+  GW_HOST="$(gcloud api-gateway gateways list --project="${PROJECT_ID}" --filter="name~capacity-hunter-gw" --format="value(defaultHostname)" --quiet 2>/dev/null | head -n 1 || true)"
+  SM_PASSCODE="$(read_secret_value "${PROJECT_ID}" "capacity-hunter-oauth-passcode")"
+  python3 - "$CR_JSON" "$GW_HOST" "$PROJECT_ID" "$REGION" "$SM_PASSCODE" <<'PY'
+import json, sys
+
+cr = json.loads(sys.argv[1])
+gw_host = sys.argv[2].strip()
+project_id = sys.argv[3].strip()
+region = sys.argv[4].strip()
+sm_passcode = sys.argv[5].strip()
+
+cr_url = (cr.get("status") or {}).get("url", "").rstrip("/")
+containers = (((cr.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or [{}]
+env_list = containers[0].get("env") or []
+envs = {e.get("name"): e.get("value", "") for e in env_list if e.get("name")}
+secret_backed = {e.get("name") for e in env_list if e.get("valueFrom") or e.get("valueSource")}
+
+auth_mode = envs.get("MCP_AUTH_MODE", "iam")
+allowed = envs.get("MCP_ALLOWED_EMAILS", "") or envs.get("DEFAULT_USER_EMAIL", "")
+passcode = sm_passcode or envs.get("MCP_OAUTH_PASSCODE", "")
+oidc_client = envs.get("OIDC_CLIENT_ID", "")
+oidc_issuer = envs.get("OIDC_ISSUER_URL", "")
+vertex_chat = envs.get("ENABLE_VERTEX_CHAT", "false")
+chat_approval = envs.get("ALLOW_CHAT_APPROVAL", "true")
+live_prov = envs.get("ENABLE_LIVE_PROVISIONING", "false")
+base_url = f"https://{gw_host}" if gw_host else cr_url
+secret_storage = "Google Cloud Secret Manager" if ("MCP_OAUTH_PASSCODE" in secret_backed or "MCP_SESSION_SECRET" in secret_backed) else "Cloud Run env vars (legacy)"
+
+print("")
+print("========================================================")
+print(f"  Capacity Hunter — Active Deployment ({project_id})")
+print("========================================================")
+if auth_mode == "iam":
+    print("  Access Mode:          Strict Private IAM")
+    print(f"  Private Cloud Run:    {cr_url}")
+    print(f"  MCP Endpoint:         {cr_url}/mcp/")
+    print(f"  Authorized User(s):   {allowed}")
+    print(f"  Live Provisioning:    {live_prov} (chat approval: {chat_approval})")
+    print(f"  Vertex AI Chat Tab 2: {vertex_chat}")
+    print(f"  Web UI Proxy Command: gcloud run services proxy gpu-hunter-web-mcp --project={project_id} --region={region} --port=8081")
+else:
+    profile = "api_gateway (Zero-Trust Gateway -> Private IAM Cloud Run)" if gw_host else "direct_oauth"
+    print(f"  Access Mode:           {profile}")
+    print(f"  Web Dashboard URL:     {base_url}")
+    print(f"  Remote MCP URL:        {base_url}/mcp")
+    print(f"  Private Cloud Run:     {cr_url}")
+    print(f"  Authorized User(s):    {allowed}")
+    print(f"  Secret Storage:        {secret_storage}")
+    print(f"  Live Provisioning:     {live_prov} (chat approval: {chat_approval})")
+    print(f"  Vertex AI Chat Tab 2:  {vertex_chat}")
+    if oidc_client:
+        print(f"  Identity Verification: Corporate OIDC SSO ({oidc_issuer})")
+        print(f"  OIDC Redirect URI:     {base_url}/oauth/idp/callback")
+    if passcode:
+        print(f"  Connector Access Code: {passcode}")
+    print("")
+    print(f"  Gemini CLI command:    gemini mcp add --transport http capacity-hunter {base_url}/mcp")
+print("========================================================")
+PY
+  exit 0
+fi
+
 DEFAULT_USER="$(gcloud config get-value account 2>/dev/null || true)"
-RAW_ACCOUNTS="$(gcloud auth list --format="value(account,status)" 2>/dev/null || true)"
-USER_OPTIONS="$(python3 - "$DEFAULT_USER" "$RAW_ACCOUNTS" <<'PY'
+if [[ -n "${USERS_ARG}" ]]; then
+  RAW_USER_INPUT="${USERS_ARG}"
+  echo "3) Authorized user email(s): ${RAW_USER_INPUT} (--users)"
+else
+  RAW_ACCOUNTS="$(gcloud auth list --format="value(account,status)" 2>/dev/null || true)"
+  USER_OPTIONS="$(python3 - "$DEFAULT_USER" "$RAW_ACCOUNTS" <<'PY'
 import sys
 
 default_u = sys.argv[1].strip()
@@ -308,103 +473,287 @@ if default_u:
 for acct, _ in parsed:
     add_acct(acct)
 
-entries.append("__MANUAL__\tEnter email manually...")
+entries.append("__MANUAL__\tEnter email(s) manually (comma-separated for teams)...")
 print("\n".join(entries))
 PY
 )"
-
-USER_EMAIL="$(select_from_menu "3) Authorized user email" "$DEFAULT_USER" "$USER_OPTIONS")"
-if [[ -z "$USER_EMAIL" ]]; then
-  echo "Error: Authorized user email is required."
-  exit 1
+  RAW_USER_INPUT="$(select_from_menu "3) Authorized user email(s)" "$DEFAULT_USER" "$USER_OPTIONS")"
 fi
+
+PARSED_USERS="$(python3 - "$RAW_USER_INPUT" <<'PY'
+import json, sys
+
+raw = sys.argv[1]
+emails = []
+seen = set()
+for part in raw.replace(";", ",").split(","):
+    e = part.strip().lower()
+    if e.startswith("user:"):
+        e = e[5:].strip()
+    if e and "@" in e and e not in seen:
+        seen.add(e)
+        emails.append(e)
+
+if not emails:
+    sys.exit(1)
+
+members_hcl = json.dumps([f"user:{e}" for e in emails])
+print(emails[0])
+print(", ".join(emails))
+print(members_hcl)
+PY
+)" || {
+  echo "Error: At least one valid authorized email address is required."
+  exit 1
+}
+
+USER_EMAIL="$(printf '%s\n' "$PARSED_USERS" | sed -n '1p')"
+AUTHORIZED_EMAILS_DISPLAY="$(printf '%s\n' "$PARSED_USERS" | sed -n '2p')"
+AUTHORIZED_MEMBERS_HCL="$(printf '%s\n' "$PARSED_USERS" | sed -n '3p')"
 
 read -rp "4) Enable live VM/Reservation provisioning? (y/N — default N = Read-Only): " INPUT_LIVE
 if is_yes "$INPUT_LIVE"; then
   ENABLE_LIVE="true"
-  echo "   -> Mode: LIVE PROVISIONING ENABLED (requires Accept in UI before spending)"
+  if [[ "${ALLOW_CHAT_APPROVAL}" == "true" ]]; then
+    echo "   -> Mode: LIVE PROVISIONING ENABLED (requires explicit confirmation in chat or Accept in Web UI)"
+  else
+    echo "   -> Mode: LIVE PROVISIONING ENABLED (Web Dashboard Accept only — chat approval locked)"
+  fi
 else
   ENABLE_LIVE="false"
   echo "   -> Mode: STRICT READ-ONLY (Safe default, \$0 compute spend risk)"
 fi
 
-read -rp "5) Enable claude.ai Web/Desktop/Mobile Custom Connector (OAuth 2.1)? (y/N — default N = Strict Private IAM): " INPUT_CONNECTOR
+IDENTITY_MODE="none"
+OIDC_ISSUER_URL="https://accounts.google.com"
+OIDC_CLIENT_ID=""
+OIDC_CLIENT_SECRET=""
+OIDC_ALLOWED_DOMAINS_HCL="[]"
+OIDC_ALLOWED_DOMAINS_DISPLAY="(none)"
 OAUTH_PASSCODE=""
-if is_yes "$INPUT_CONNECTOR"; then
-  ENABLE_CONNECTOR="true"
-  read -rsp "   Connector Access Code (press Enter to auto-generate): " INPUT_PASSCODE
-  echo ""
-  if [[ -n "$INPUT_PASSCODE" ]]; then
-    OAUTH_PASSCODE="$INPUT_PASSCODE"
+OAUTH_SESSION_SECRET=""
+PASSCODE_STATUS_NOTE=""
+
+if [[ "${ACCESS_MODE}" != "iam" ]]; then
+  if [[ "${USE_SSO}" == "true" ]]; then
+    IDENTITY_MODE="oidc"
+    echo ""
+    echo "Configuring Corporate OIDC SSO (--sso):"
+    read -rp "   OIDC Issuer URL [https://accounts.google.com]: " INPUT_ISSUER
+    OIDC_ISSUER_URL="${INPUT_ISSUER:-https://accounts.google.com}"
+
+    read -rp "   OIDC OAuth Client ID: " OIDC_CLIENT_ID
+    if [[ -z "${OIDC_CLIENT_ID}" ]]; then
+      echo "Error: OIDC OAuth Client ID is required for --sso mode."
+      exit 1
+    fi
+
+    read -rsp "   OIDC OAuth Client Secret: " OIDC_CLIENT_SECRET
+    echo ""
+    if [[ -z "${OIDC_CLIENT_SECRET}" ]]; then
+      echo "Error: OIDC OAuth Client Secret is required for --sso mode."
+      exit 1
+    fi
+
+    USER_DOMAIN="${USER_EMAIL#*@}"
+    DEFAULT_DOMAIN=""
+    if [[ "${USER_DOMAIN}" != "gmail.com" && "${USER_DOMAIN}" != "googlemail.com" && "${USER_DOMAIN}" != "${USER_EMAIL}" ]]; then
+      DEFAULT_DOMAIN="${USER_DOMAIN}"
+    fi
+    read -rp "   Allowed Corporate Domain(s), comma-separated [${DEFAULT_DOMAIN}]: " INPUT_DOMAINS
+    RAW_DOMAINS="${INPUT_DOMAINS:-$DEFAULT_DOMAIN}"
+    if [[ -n "${RAW_DOMAINS}" ]]; then
+      OIDC_ALLOWED_DOMAINS_DISPLAY="${RAW_DOMAINS}"
+      OIDC_ALLOWED_DOMAINS_HCL="$(python3 - "$RAW_DOMAINS" <<'PY'
+import json, sys
+items = [d.strip().lower().lstrip("@") for d in sys.argv[1].split(",") if d.strip()]
+print(json.dumps(items))
+PY
+)"
+    fi
+    OAUTH_SESSION_SECRET="$(read_secret_value "${PROJECT_ID}" "capacity-hunter-session-secret")"
+    if [[ -z "${OAUTH_SESSION_SECRET}" || "${OAUTH_SESSION_SECRET}" == "__AUTO__" ]]; then
+      OAUTH_SESSION_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    fi
+    echo "   -> Identity: Corporate OIDC SSO (${OIDC_ISSUER_URL}, domains: ${OIDC_ALLOWED_DOMAINS_DISPLAY})"
   else
-    OAUTH_PASSCODE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
+    IDENTITY_MODE="passcode"
+    if [[ "${ROTATE_CODE}" != "true" ]]; then
+      # Prefer existing Secret Manager value; fall back to legacy Cloud Run env var on v0.5 -> v1.0 upgrade
+      EXISTING_SM_CODE="$(read_secret_value "${PROJECT_ID}" "capacity-hunter-oauth-passcode")"
+      EXISTING_SM_SESS="$(read_secret_value "${PROJECT_ID}" "capacity-hunter-session-secret")"
+      if [[ "${#EXISTING_SM_CODE}" -ge 12 ]]; then
+        OAUTH_PASSCODE="${EXISTING_SM_CODE}"
+        if [[ -n "${EXISTING_SM_SESS}" && "${EXISTING_SM_SESS}" != "__AUTO__" ]]; then
+          OAUTH_SESSION_SECRET="${EXISTING_SM_SESS}"
+        fi
+        PASSCODE_STATUS_NOTE="preserved existing Secret Manager access code (use --rotate-code to regenerate)"
+      else
+        EXISTING_CR_JSON="$(gcloud run services describe gpu-hunter-web-mcp --project="${PROJECT_ID}" --region="${REGION}" --format="json" --quiet 2>/dev/null || true)"
+        if [[ -n "${EXISTING_CR_JSON}" ]]; then
+          EXISTING_SECRETS="$(python3 - "$EXISTING_CR_JSON" <<'PY'
+import json, sys
+cr = json.loads(sys.argv[1])
+containers = (((cr.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or [{}]
+envs = {e.get("name"): e.get("value", "") for e in (containers[0].get("env") or []) if e.get("name")}
+code = envs.get("MCP_OAUTH_PASSCODE", "").strip()
+sess = envs.get("MCP_SESSION_SECRET", "").strip()
+if len(code) >= 12 and code.lower() not in ("y", "n", "yes", "no"):
+    print(f"{code}\t{sess}")
+PY
+)"
+          if [[ -n "${EXISTING_SECRETS}" ]]; then
+            OAUTH_PASSCODE="${EXISTING_SECRETS%%$'\t'*}"
+            OAUTH_SESSION_SECRET="${EXISTING_SECRETS#*$'\t'}"
+            PASSCODE_STATUS_NOTE="migrating existing access code into Secret Manager (use --rotate-code to regenerate)"
+          fi
+        fi
+      fi
+    fi
+
+    if [[ -z "${OAUTH_PASSCODE}" ]]; then
+      OAUTH_PASSCODE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
+      PASSCODE_STATUS_NOTE="auto-generated 24-char code stored in Secret Manager (printed at end of deploy)"
+    fi
+    if [[ -z "${OAUTH_SESSION_SECRET}" ]]; then
+      OAUTH_SESSION_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    fi
+    if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
+      echo "   -> HTTPS MCP Endpoint: Governed GCP API Gateway -> Private IAM Cloud Run"
+    else
+      echo "   -> HTTPS MCP Endpoint: Direct Cloud Run OAuth 2.1 (--direct)"
+    fi
+    echo "   -> Connection Auth:    OAuth 2.1 + PKCE (${PASSCODE_STATUS_NOTE})"
   fi
-  echo "   -> Auth: OAuth 2.1 + PKCE Custom Connector (works on claude.ai, Chromebook, Desktop & Mobile)"
 else
-  ENABLE_CONNECTOR="false"
-  echo "   -> Auth: STRICT PRIVATE IAM (Cloud Run private; access via proxy or connect_claude.sh)"
+  echo "   -> Auth: STRICT PRIVATE IAM (--iam: Cloud Run private; access via connect_claude.sh or gcloud proxy)"
 fi
 
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/gpu-hunter/gpu-hunter-web-mcp:latest"
 
+SA_ROLES_LIST="roles/compute.viewer, roles/logging.viewer, roles/datastore.user"
+if [[ "${ENABLE_VERTEX_CHAT}" == "true" ]]; then
+  SA_ROLES_LIST="${SA_ROLES_LIST}, roles/aiplatform.user"
+fi
 if [[ "${ENABLE_LIVE}" == "true" ]]; then
-  SA_ROLES_DESC="roles/compute.viewer, roles/logging.viewer, roles/datastore.user, roles/aiplatform.user, roles/compute.instanceAdmin.v1"
+  SA_ROLES_DESC="${SA_ROLES_LIST}, roles/compute.instanceAdmin.v1, roles/compute.futureReservationUser"
 else
-  SA_ROLES_DESC="roles/compute.viewer, roles/logging.viewer, roles/datastore.user, roles/aiplatform.user (Strict Read-Only)"
+  SA_ROLES_DESC="${SA_ROLES_LIST} (Strict Read-Only)"
 fi
 
-if [[ "${ENABLE_CONNECTOR}" == "true" ]]; then
-  ACCESS_DESC="OAuth 2.1 + PKCE public HTTPS endpoint (invoker_iam_disabled=true; restricted to ${USER_EMAIL} + passcode)"
+# Calculate exact API count: 2 bootstrap + 7 core + optional vertex + optional secretmanager + optional 3 API Gateway
+API_COUNT=9
+if [[ "${ENABLE_VERTEX_CHAT}" == "true" ]]; then
+  API_COUNT=$((API_COUNT + 1))
+fi
+if [[ "${ACCESS_MODE}" != "iam" ]]; then
+  API_COUNT=$((API_COUNT + 1))
+fi
+if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
+  API_COUNT=$((API_COUNT + 3))
+  ACCESS_DESC="Private IAM Cloud Run + Governed HTTPS API Gateway + OAuth 2.1/PKCE (${IDENTITY_MODE})"
+elif [[ "${ACCESS_MODE}" == "direct_oauth" ]]; then
+  ACCESS_DESC="Direct Cloud Run OAuth 2.1 + PKCE (${IDENTITY_MODE})"
 else
-  ACCESS_DESC="Strict Private Cloud Run IAM (roles/run.invoker granted only to user:${USER_EMAIL})"
+  ACCESS_DESC="Strict Private Cloud Run IAM (roles/run.invoker granted only to ${AUTHORIZED_EMAILS_DISPLAY})"
 fi
 
 echo ""
 echo "========================================================"
 echo "  Pre-Flight Summary & Consent Check (No Changes Yet)"
 echo "========================================================"
-echo "  Target Project:    ${PROJECT_ID}"
-echo "  Region:            ${REGION}"
-echo "  Authorized User:   ${USER_EMAIL}"
+echo "  Target Project:     ${PROJECT_ID}"
+echo "  Region:             ${REGION}"
+echo "  Authorized User(s): ${AUTHORIZED_EMAILS_DISPLAY}"
 echo ""
-echo "  10 GCP APIs to be enabled in '${PROJECT_ID}':"
+echo "  ${API_COUNT} GCP APIs to be enabled in '${PROJECT_ID}':"
 echo "    - cloudresourcemanager.googleapis.com  (project & IAM policy reads)"
 echo "    - serviceusage.googleapis.com          (check/enable required APIs)"
-echo "    - compute.googleapis.com               (inspect GPU zones, quotas, reservations)"
-echo "    - logging.googleapis.com               (read ZONE_RESOURCE_POOL_EXHAUSTED logs)"
-echo "    - firestore.googleapis.com             (isolated 'gpu-hunter' DB for hunts & approvals)"
-echo "    - aiplatform.googleapis.com            (Vertex AI Claude chat in Web UI Tab 2)"
+echo "    - compute.googleapis.com               (quotas, zones, reservations, Spot Advisor & Calendar Mode)"
+echo "    - logging.googleapis.com               (read ZONE_RESOURCE_POOL_EXHAUSTED stockout logs)"
+echo "    - firestore.googleapis.com             (isolated 'gpu-hunter' DB for hunts, proposals & OAuth)"
 echo "    - run.googleapis.com                   (host Cloud Run Web UI & /mcp endpoint)"
-echo "    - iam.googleapis.com                   (create least-privilege gpu-hunter-sa)"
+echo "    - iam.googleapis.com                   (create least-privilege service account(s))"
 echo "    - artifactregistry.googleapis.com      (store project-owned container image)"
-echo "    - cloudbuild.googleapis.com            (optional remote container build if needed)"
+echo "    - cloudbuild.googleapis.com            (remote container build fallback if local docker push fails)"
+if [[ "${ENABLE_VERTEX_CHAT}" == "true" ]]; then
+  echo "    - aiplatform.googleapis.com            (opt-in Web UI Tab 2 Claude on Vertex AI chat)"
+fi
+if [[ "${ACCESS_MODE}" != "iam" ]]; then
+  echo "    - secretmanager.googleapis.com         (store OAuth secrets outside plaintext Cloud Run env vars)"
+fi
+if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
+  echo "    - apigateway.googleapis.com            (public HTTPS front door to IAM-private Cloud Run)"
+  echo "    - servicemanagement.googleapis.com     (API Gateway OpenAPI config & managed service)"
+  echo "    - servicecontrol.googleapis.com        (API Gateway runtime access control)"
+fi
 echo ""
 echo "  GCP Resources to be created/updated:"
 echo "    - Artifact Registry repo:  gpu-hunter (${REGION})"
 echo "    - Firestore Native DB:     gpu-hunter (isolated from '(default)')"
 echo "    - Service Account:         gpu-hunter-sa@${PROJECT_ID}.iam.gserviceaccount.com"
 echo "    - Service Account Roles:   ${SA_ROLES_DESC}"
+if [[ "${ACCESS_MODE}" != "iam" ]]; then
+  echo "    - Secret Manager Secrets:  capacity-hunter-* (per-secret roles/secretmanager.secretAccessor)"
+fi
 echo "    - Cloud Run v2 Service:    gpu-hunter-web-mcp"
+if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
+  echo "    - API Gateway Invoker SA:  gpu-hunter-apigw-sa@${PROJECT_ID}.iam.gserviceaccount.com (sole gateway roles/run.invoker)"
+  echo "    - GCP API Gateway:         capacity-hunter-gw (strict OpenAPI path allowlist)"
+fi
 echo "    - Access Mode:             ${ACCESS_DESC}"
+echo "    - Vertex AI Chat (Tab 2):  ${ENABLE_VERTEX_CHAT} (opt-in via --with-vertex-chat)"
+echo "    - Chat Spend Approval:     ${ALLOW_CHAT_APPROVAL} (pass --web-ui-approval-only to lock to Web UI clicks)"
+echo "    - Container Build:         Docker build & push to Artifact Registry (auto-fallback to Cloud Build in '${PROJECT_ID}' if needed)"
 echo ""
-echo "  Note: Terraform will also show its exact diff and ask you to type 'yes' before applying."
+if [[ "${STEP_BY_STEP}" == "true" ]]; then
+  echo "  Execution Mode:    Step-by-step (--step-by-step: pauses for manual confirmation at each Terraform & Cloud Build step)"
+else
+  echo "  Execution Mode:    Single-gate unattended run (runs Steps 1-3 & finalization automatically after approval; ~5-10 min on first API Gateway deploy)"
+  echo "                     Tip: Pass --step-by-step if you want to review and type 'yes' on every Terraform diff."
+fi
 echo "========================================================"
-read -rp "Do you approve enabling these 10 APIs and deploying these resources into '${PROJECT_ID}'? (y/N): " CONFIRM_DEPLOY
+read -rp "Do you approve enabling these ${API_COUNT} APIs, building the container, and deploying these resources into '${PROJECT_ID}'? (y/N): " CONFIRM_DEPLOY
 if ! is_yes "$CONFIRM_DEPLOY"; then
   echo "Aborted. No APIs were enabled and no resources were created."
   exit 0
 fi
 
-TF_VARS=(
-  -var="project_id=${PROJECT_ID}"
-  -var="region=${REGION}"
-  -var="image_uri=${IMAGE_URI}"
-  -var="enable_live_provisioning=${ENABLE_LIVE}"
-  -var="enable_claude_ai_connector=${ENABLE_CONNECTOR}"
-  -var="oauth_passcode=${OAUTH_PASSCODE}"
-  -var="default_user_email=${USER_EMAIL}"
-  -var="authorized_members=[\"user:${USER_EMAIL}\"]"
-)
+PUBLIC_BASE_URL=""
+if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
+  EXISTING_GW_HOST="$(gcloud api-gateway gateways list --project="${PROJECT_ID}" --filter="name~capacity-hunter-gw" --format="value(defaultHostname)" --quiet 2>/dev/null | head -n 1 || true)"
+  if [[ -n "${EXISTING_GW_HOST}" ]]; then
+    PUBLIC_BASE_URL="https://${EXISTING_GW_HOST}"
+  fi
+fi
+
+build_tf_vars() {
+  TF_VARS=(
+    -var="project_id=${PROJECT_ID}"
+    -var="region=${REGION}"
+    -var="image_uri=${IMAGE_URI}"
+    -var="enable_live_provisioning=${ENABLE_LIVE}"
+    -var="enable_vertex_chat=${ENABLE_VERTEX_CHAT}"
+    -var="allow_chat_approval=${ALLOW_CHAT_APPROVAL}"
+    -var="use_secret_manager=true"
+    -var="access_mode=${ACCESS_MODE}"
+    -var="public_base_url=${PUBLIC_BASE_URL}"
+    -var="oidc_issuer_url=${OIDC_ISSUER_URL}"
+    -var="oidc_client_id=${OIDC_CLIENT_ID}"
+    -var="oidc_client_secret=${OIDC_CLIENT_SECRET}"
+    -var="oidc_allowed_domains=${OIDC_ALLOWED_DOMAINS_HCL}"
+    -var="oauth_session_secret=${OAUTH_SESSION_SECRET}"
+    -var="oauth_passcode=${OAUTH_PASSCODE}"
+    -var="default_user_email=${USER_EMAIL}"
+    -var="authorized_members=${AUTHORIZED_MEMBERS_HCL}"
+  )
+}
+build_tf_vars
+
+TF_APPROVE_ARGS=(-auto-approve)
+if [[ "${STEP_BY_STEP}" == "true" ]]; then
+  TF_APPROVE_ARGS=()
+fi
 
 refresh_gcp_token() {
   GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)"
@@ -424,10 +773,14 @@ tf_import_if_missing() {
 }
 
 run_cloud_build_with_consent() {
-  read -rp "Submit container build to Cloud Build inside '${PROJECT_ID}'? (y/N): " CONFIRM_CLOUDBUILD
-  if ! is_yes "$CONFIRM_CLOUDBUILD"; then
-    echo "Aborted Cloud Build. Build & push '${IMAGE_URI}' manually, then re-run ./deploy.sh."
-    exit 1
+  if [[ "${STEP_BY_STEP}" == "true" ]]; then
+    read -rp "Submit container build to Cloud Build inside '${PROJECT_ID}'? (y/N): " CONFIRM_CLOUDBUILD
+    if ! is_yes "$CONFIRM_CLOUDBUILD"; then
+      echo "Aborted Cloud Build. Build & push '${IMAGE_URI}' manually, then re-run ./deploy.sh."
+      exit 1
+    fi
+  else
+    echo "Falling back to Cloud Build inside '${PROJECT_ID}' (already approved in Pre-Flight)..."
   fi
   gcloud builds submit --project "${PROJECT_ID}" --tag "${IMAGE_URI}" .
 }
@@ -441,7 +794,7 @@ terraform init -upgrade >/dev/null
 tf_import_if_missing \
   "google_artifact_registry_repository.gpu_hunter_repo" \
   "projects/${PROJECT_ID}/locations/${REGION}/repositories/gpu-hunter"
-terraform apply \
+terraform apply ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} \
   -target=google_project_service.apis \
   -target=google_artifact_registry_repository.gpu_hunter_repo \
   "${TF_VARS[@]}"
@@ -462,7 +815,10 @@ else
 fi
 
 echo ""
-echo "[Step 3/3] Deploying Firestore, least-privilege Service Account, & Cloud Run..."
+echo "[Step 3/3] Deploying Firestore, Secret Manager, Service Accounts, Cloud Run & HTTPS API Gateway..."
+if [[ "${ACCESS_MODE}" == "api_gateway" && -z "${PUBLIC_BASE_URL}" ]]; then
+  echo "   (Note: First-time GCP API Gateway creation typically takes 5-10 minutes.)"
+fi
 refresh_gcp_token
 pushd terraform >/dev/null
 tf_import_if_missing \
@@ -474,45 +830,106 @@ tf_import_if_missing \
 tf_import_if_missing \
   "google_cloud_run_v2_service.gpu_hunter" \
   "projects/${PROJECT_ID}/locations/${REGION}/services/gpu-hunter-web-mcp"
-if ! terraform apply "${TF_VARS[@]}"; then
+if [[ "${ACCESS_MODE}" != "iam" ]]; then
+  tf_import_if_missing \
+    "google_secret_manager_secret.oauth_session_secret[0]" \
+    "projects/${PROJECT_ID}/secrets/capacity-hunter-session-secret"
+  if [[ "${USE_SSO}" == "true" ]]; then
+    tf_import_if_missing \
+      "google_secret_manager_secret.oidc_client_secret[0]" \
+      "projects/${PROJECT_ID}/secrets/capacity-hunter-oidc-client-secret"
+  else
+    tf_import_if_missing \
+      "google_secret_manager_secret.oauth_passcode[0]" \
+      "projects/${PROJECT_ID}/secrets/capacity-hunter-oauth-passcode"
+  fi
+fi
+if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
+  tf_import_if_missing \
+    "google_service_account.apigw_sa[0]" \
+    "projects/${PROJECT_ID}/serviceAccounts/gpu-hunter-apigw-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+fi
+# Apply SA IAM role changes first so toggling roles (e.g. v0.5 -> v1.0) never collides with API Gateway create_before_destroy
+if terraform state list 2>/dev/null | grep -q '^google_project_iam_member\.sa_roles'; then
+  terraform apply ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} \
+    -target=google_project_iam_member.sa_roles \
+    "${TF_VARS[@]}"
+fi
+if ! terraform apply ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} "${TF_VARS[@]}"; then
   popd >/dev/null
-  if [[ "${ENABLE_CONNECTOR}" == "true" ]]; then
+  if [[ "${ACCESS_MODE}" == "direct_oauth" ]]; then
     echo ""
-    echo "Tip: If Terraform failed disabling the Cloud Run Invoker IAM check due to an organization policy"
-    echo "(constraints/run.managed.requireInvokerIam), re-run ./deploy.sh and answer 'N' to step 5 for"
-    echo "Strict Private IAM mode, or deploy to a project without that restriction."
+    echo "Tip: Direct Cloud Run public access was blocked by an organization policy."
+    echo "Re-run './deploy.sh' (without --direct) to deploy via GCP API Gateway with IAM-private Cloud Run."
   fi
   exit 1
 fi
+
 CLOUD_RUN_URL="$(terraform output -raw cloud_run_url)"
+API_GATEWAY_URL="$(terraform output -raw api_gateway_url)"
+CONNECTOR_URL="$(terraform output -raw connector_url)"
+OIDC_REDIRECT_URI="$(terraform output -raw oidc_redirect_uri)"
+
+# On first API Gateway deploy, sync PUBLIC_BASE_URL into Cloud Run so OAuth metadata advertises the Gateway URL
+if [[ "${ACCESS_MODE}" == "api_gateway" && -n "${API_GATEWAY_URL}" && "${PUBLIC_BASE_URL}" != "${API_GATEWAY_URL}" ]]; then
+  echo ""
+  if [[ "${STEP_BY_STEP}" == "true" ]]; then
+    echo "[Finalizing] Linking OAuth discovery URL (${API_GATEWAY_URL}) to Cloud Run (type 'yes' to confirm)..."
+  else
+    echo "[Finalizing] Linking OAuth discovery URL (${API_GATEWAY_URL}) to Cloud Run..."
+  fi
+  PUBLIC_BASE_URL="${API_GATEWAY_URL}"
+  build_tf_vars
+  refresh_gcp_token
+  terraform apply ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} -target=google_cloud_run_v2_service.gpu_hunter "${TF_VARS[@]}"
+fi
 popd >/dev/null
 
 echo ""
 echo "========================================================"
-echo "  Deployment Complete!"
+echo "  Deployment Complete! (Capacity Hunter v1.0)"
 echo "========================================================"
-if [[ "${ENABLE_CONNECTOR}" == "true" ]]; then
-  echo "  Web UI (OAuth login): ${CLOUD_RUN_URL}"
-  echo "  MCP Connector URL:    ${CLOUD_RUN_URL}/mcp"
-  echo "  Authorized Email:     ${USER_EMAIL}"
-  echo "  Connector Access Code: ${OAUTH_PASSCODE}"
+if [[ "${ACCESS_MODE}" == "api_gateway" || "${ACCESS_MODE}" == "direct_oauth" ]]; then
+  WEB_URL="${API_GATEWAY_URL:-$CLOUD_RUN_URL}"
+  echo "  Remote MCP URL:        ${CONNECTOR_URL}"
+  echo "  Web Dashboard URL:     ${WEB_URL}"
+  echo "  Authorized User(s):    ${AUTHORIZED_EMAILS_DISPLAY}"
+  echo "  Secret Storage:        Google Cloud Secret Manager"
+  if [[ "${IDENTITY_MODE}" == "oidc" ]]; then
+    echo "  Identity Provider:     Corporate OIDC SSO (${OIDC_ISSUER_URL})"
+    echo "  OIDC Redirect URI:     ${OIDC_REDIRECT_URI}"
+    echo ""
+    echo "  -> One-Time SSO Step: Add '${OIDC_REDIRECT_URI}' to your OAuth Client's Authorized Redirect URIs."
+  else
+    echo "  Connector Access Code: ${OAUTH_PASSCODE}"
+  fi
   echo ""
-  echo "  -> Connect claude.ai (syncs across Web, Chromebook, Desktop & Mobile):"
-  echo "     1. Open https://claude.ai -> Customize -> Connectors -> Add custom connector"
-  echo "     2. Name: GCP Capacity Hunter"
-  echo "     3. Remote MCP Server URL: ${CLOUD_RUN_URL}/mcp"
-  echo "     4. Click Connect, then sign in with your email + Connector Access Code above."
+  echo "  -> Connect to Claude (claude.ai Web, Chromebook, Desktop & Mobile):"
+  echo "     1. Open Claude -> Customize (or Settings) -> Connectors -> Add custom connector"
+  echo "     2. Name: Capacity Hunter"
+  echo "     3. Remote MCP Server URL: ${CONNECTOR_URL}"
+  echo "     4. Leave OAuth Client ID/Secret blank -> click Add -> click Connect"
+  if [[ "${IDENTITY_MODE}" == "oidc" ]]; then
+    echo "     5. In the popup, click 'Sign in with Google' to verify your corporate account."
+  else
+    echo "     5. In the popup, enter your authorized email + the Connector Access Code above."
+  fi
   echo ""
-  echo "  -> (Optional) Connect local Claude Desktop / Claude Code via gcloud IAM:"
-  echo "     ./connect_claude.sh ${CLOUD_RUN_URL}"
+  echo "  -> Connect to Gemini CLI:"
+  echo "     gemini mcp add --transport http capacity-hunter ${CONNECTOR_URL}"
+  echo "     Then launch 'gemini' and run '/mcp auth capacity-hunter' to complete OAuth sign-in."
+  echo ""
+  echo "  -> Forgot your URL or Access Code later? Run: ./deploy.sh --show-info"
 else
+  echo "  Access Mode:       Strict Private IAM (Zero public endpoint)"
   echo "  Web UI (private):  ${CLOUD_RUN_URL}"
   echo "  MCP Endpoint:      ${CLOUD_RUN_URL}/mcp/"
   echo ""
-  echo "  -> Open the Web UI securely:"
+  echo "  -> Open the Web UI securely in Chrome:"
   echo "     gcloud run services proxy gpu-hunter-web-mcp --project=${PROJECT_ID} --region=${REGION} --port=8081"
+  echo "     Then open http://127.0.0.1:8081 in Chrome."
   echo ""
-  echo "  -> Connect Claude Desktop / Claude Code (zero JSON editing):"
+  echo "  -> Connect Claude Desktop, Claude Code & Gemini CLI via gcloud IAM:"
   echo "     ./connect_claude.sh ${CLOUD_RUN_URL}"
 fi
 echo "========================================================"

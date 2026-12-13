@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "gcp-gpu-hunter": {
+    "capacity-hunter": {
       "command": "uvx",
       "args": [
         "--from",

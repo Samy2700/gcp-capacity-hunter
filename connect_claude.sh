@@ -11,7 +11,7 @@ BASE_URL="${1%/}"
 MCP_URL="${BASE_URL}/mcp/"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "Installing local Claude Desktop bridge (gpu-hunter-desktop)..."
+echo "Installing local IAM MCP bridge (gpu-hunter-desktop)..."
 if command -v uv >/dev/null 2>&1; then
   CMD="uvx"
   ARGS_JSON="[\"--from\", \"${SCRIPT_DIR}\", \"gpu-hunter-desktop\"]"
@@ -25,7 +25,7 @@ else
   ARGS_JSON="[]"
 fi
 
-# Detect Claude Desktop config location (macOS or Linux)
+# 1. Detect Claude Desktop config location (macOS or Linux)
 if [[ "$(uname -s)" == "Darwin" ]]; then
   CONFIG_FILE="${HOME}/Library/Application Support/Claude/claude_desktop_config.json"
 else
@@ -48,7 +48,7 @@ if cfg_path.exists():
 else:
     data = {}
 
-data.setdefault("mcpServers", {})["gcp-gpu-hunter"] = {
+data.setdefault("mcpServers", {})["capacity-hunter"] = {
     "command": cmd,
     "args": args,
     "env": {"CLOUD_RUN_MCP_URL": mcp_url},
@@ -58,18 +58,33 @@ cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 print(f"Updated Claude Desktop config: {cfg_path}")
 PY
 
+# 2. Register with Claude Code CLI if installed
 if command -v claude >/dev/null 2>&1; then
-  echo "Detected Claude Code CLI — registering MCP server 'gcp-gpu-hunter'..."
+  echo "Detected Claude Code CLI — registering MCP server 'capacity-hunter'..."
+  claude mcp remove capacity-hunter >/dev/null 2>&1 || true
   claude mcp remove gcp-gpu-hunter >/dev/null 2>&1 || true
   if command -v uv >/dev/null 2>&1; then
-    claude mcp add gcp-gpu-hunter -e "CLOUD_RUN_MCP_URL=${MCP_URL}" -- uvx --from "${SCRIPT_DIR}" gpu-hunter-desktop
+    claude mcp add capacity-hunter -e "CLOUD_RUN_MCP_URL=${MCP_URL}" -- uvx --from "${SCRIPT_DIR}" gpu-hunter-desktop
   else
-    claude mcp add gcp-gpu-hunter -e "CLOUD_RUN_MCP_URL=${MCP_URL}" -- "${CMD}"
+    claude mcp add capacity-hunter -e "CLOUD_RUN_MCP_URL=${MCP_URL}" -- "${CMD}"
+  fi
+fi
+
+# 3. Register with Gemini CLI if installed (uses same stdio gcloud-IAM bridge)
+if command -v gemini >/dev/null 2>&1; then
+  echo "Detected Gemini CLI — registering MCP server 'capacity-hunter'..."
+  gemini mcp remove capacity-hunter >/dev/null 2>&1 || true
+  if command -v uv >/dev/null 2>&1; then
+    gemini mcp add --scope user capacity-hunter -e "CLOUD_RUN_MCP_URL=${MCP_URL}" uvx --from "${SCRIPT_DIR}" gpu-hunter-desktop
+  else
+    gemini mcp add --scope user capacity-hunter -e "CLOUD_RUN_MCP_URL=${MCP_URL}" "${CMD}"
   fi
 fi
 
 echo ""
 echo "Done!"
-echo " - Claude Desktop (macOS/Windows): Restart Claude Desktop and check Connectors/Tools."
-echo " - Claude Code (Cloud Shell/Linux/macOS): Run 'claude' and type '/mcp' to verify 'gcp-gpu-hunter'."
+echo " - Claude Desktop (macOS/Linux): Restart Claude Desktop and check Connectors/Tools."
+echo " - Claude Code CLI: Run 'claude' and type '/mcp' to verify 'capacity-hunter'."
+echo " - Gemini CLI: Run 'gemini' and type '/mcp' to verify 'capacity-hunter'."
+echo "   (For Remote API Gateway URLs, you can also run: gemini mcp add --transport http capacity-hunter https://<gateway>/mcp)"
 echo "(Make sure 'gcloud auth login' is active on this machine.)"
