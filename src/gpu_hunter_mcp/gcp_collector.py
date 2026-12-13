@@ -1,11 +1,22 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import quote
 
+import google.auth
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.api_core.exceptions import GoogleAPIError
 from google.cloud import compute_v1
 from google.cloud import logging as cloud_logging
+import httpx
 
-from gpu_hunter_mcp.catalog import GEO_PREFIXES, GPU_CATALOG, GPUSpec
+from gpu_hunter_mcp.catalog import (
+    GEO_PREFIXES,
+    GPU_CATALOG,
+    GPUSpec,
+    MachineShape,
+    resolve_machine_shape,
+)
 
 
 def _extract_region_from_zone(zone: str) -> str:
@@ -66,14 +77,119 @@ def _fetch_idle_reservations(project_id: str) -> dict[str, int]:
     return idle
 
 
-def _build_console_links(project_id: str, region: str, zone: str, spec: GPUSpec) -> dict[str, str]:
+def _get_compute_readonly_token() -> str | None:
+    """Fetches an ADC OAuth2 access token for read-only Compute Engine Advice REST calls."""
+    try:
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/compute.readonly"])
+        if not creds.valid or not creds.token:
+            creds.refresh(GoogleAuthRequest())
+        return str(creds.token) if creds.token else None
+    except Exception:
+        return None
+
+
+def _query_spot_advisor_region(
+    project_id: str,
+    region: str,
+    spec: GPUSpec,
+    shape: MachineShape,
+    zones: list[str],
+    access_token: str,
+) -> dict[str, dict[str, Any]]:
+    """Queries GCP Compute Engine Spot Capacity Advisor (compute/beta advice/capacity) for one region."""
+    if not zones or not access_token:
+        return {}
+    selection: dict[str, Any] = {"machineTypes": [shape.machine_type]}
+    if shape.attach_guest_accelerators:
+        selection["guestAccelerators"] = [
+            {"acceleratorType": spec.slug, "acceleratorCount": shape.gpus_per_vm}
+        ]
+    body = {
+        "distributionPolicy": {
+            "targetShape": "ANY_SINGLE_ZONE",
+            "zones": [{"zone": f"zones/{z}"} for z in sorted(set(zones))],
+        },
+        "instanceFlexibilityPolicy": {
+            "instanceSelections": {"primary": selection},
+        },
+        "instanceProperties": {
+            "scheduling": {"provisioningModel": "SPOT"},
+        },
+        "size": max(1, shape.vm_count),
+    }
+    url = f"https://compute.googleapis.com/compute/beta/projects/{project_id}/regions/{region}/advice/capacity"
+    try:
+        resp = httpx.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            json=body,
+            timeout=10.0,
+        )
+        if resp.status_code != 200:
+            return {}
+        data = resp.json()
+    except Exception:
+        return {}
+
+    scored: dict[str, dict[str, Any]] = {}
+    for rec in data.get("recommendations") or []:
+        scores = rec.get("scores") or {}
+        obtainability = scores.get("obtainability")
+        est_uptime = scores.get("estimatedUptime")
+        for shard in rec.get("shards") or []:
+            raw_zone = str(shard.get("zone") or "")
+            zone_name = raw_zone.rsplit("/", 1)[-1] if raw_zone else ""
+            if not zone_name:
+                continue
+            key = f"{zone_name}:{spec.slug}"
+            prev = scored.get(key)
+            ob_val = float(obtainability) if obtainability is not None else None
+            if prev is None or (ob_val is not None and (prev.get("obtainability") or -1.0) < ob_val):
+                scored[key] = {
+                    "obtainability": round(ob_val, 3) if ob_val is not None else None,
+                    "estimated_uptime": str(est_uptime) if est_uptime else None,
+                }
+    return scored
+
+
+def _fetch_spot_capacity_advice(
+    project_id: str,
+    region_tasks: list[tuple[str, GPUSpec, MachineShape, list[str]]],
+    max_regions: int = 6,
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Fetches Spot Capacity Advisor scores in parallel for top candidate (region, spec) pairs."""
+    if not region_tasks:
+        return {}, 0
+    access_token = _get_compute_readonly_token()
+    if not access_token:
+        return {}, 0
+
+    selected = region_tasks[:max_regions]
+    combined: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(selected))) as pool:
+        futures = [
+            pool.submit(_query_spot_advisor_region, project_id, reg, spec, shape, zones, access_token)
+            for reg, spec, shape, zones in selected
+        ]
+        for fut in futures:
+            try:
+                combined.update(fut.result())
+            except Exception:
+                pass
+    return combined, len(selected)
+
+
+def _build_console_links(project_id: str, region: str, zone: str, spec: GPUSpec, shape: MachineShape) -> dict[str, str]:
     quota_url = (
         f"https://console.cloud.google.com/iam-admin/quotas?project={project_id}"
         f"&pageState=(%22allQuotasTable%22:(%22f%22:%22{quote(spec.od_quota_metric)}%22))"
     )
     vm_url = (
         f"https://console.cloud.google.com/compute/instancesAdd?project={project_id}"
-        f"&zone={zone}&machineType={spec.default_machine_type}"
+        f"&zone={zone}&machineType={shape.machine_type}"
     )
     logs_url = (
         "https://console.cloud.google.com/logs/query;query="
@@ -86,25 +202,39 @@ def _build_console_links(project_id: str, region: str, zone: str, spec: GPUSpec)
     }
 
 
-def _build_cli_command(project_id: str, zone: str, spec: GPUSpec, gpu_count: int, model: str) -> str:
+def _build_cli_command(project_id: str, zone: str, spec: GPUSpec, shape: MachineShape, model: str) -> str:
+    short = spec.slug.replace("nvidia-", "").replace("tesla-", "")
+    accel_flag = (
+        f" --accelerator=type={spec.slug},count={shape.gpus_per_vm}"
+        if shape.attach_guest_accelerators
+        else ""
+    )
+    if model == "RESERVATION":
+        return (
+            f"gcloud compute reservations create gpu-res-{short} "
+            f"--project={project_id} --zone={zone} "
+            f"--vm-count={shape.vm_count} --machine-type={shape.machine_type}{accel_flag} "
+            f"--require-specific-reservation"
+        )
     if model == "SPOT":
         return (
-            f"gcloud compute instances create gpu-train-{spec.slug.split('-')[1]} "
+            f"gcloud compute instances create gpu-spot-{short} "
             f"--project={project_id} --zone={zone} "
-            f"--machine-type={spec.default_machine_type} "
-            f"--provisioning-model=SPOT --instance-termination-action=STOP"
+            f"--machine-type={shape.machine_type}{accel_flag} "
+            f"--maintenance-policy=TERMINATE --provisioning-model=SPOT --instance-termination-action=STOP"
         )
     if model == "DWS_FLEX_START":
         return (
-            f"gcloud compute instances create gpu-dws-{spec.slug.split('-')[1]} "
+            f"gcloud compute instances create gpu-dws-{short} "
             f"--project={project_id} --zone={zone} "
-            f"--machine-type={spec.default_machine_type} "
-            f"--provisioning-model=FLEX_START --max-run-duration=7d"
+            f"--machine-type={shape.machine_type}{accel_flag} "
+            f"--maintenance-policy=TERMINATE --provisioning-model=FLEX_START --max-run-duration=7d"
         )
     return (
-        f"gcloud compute instances create gpu-train-{spec.slug.split('-')[1]} "
+        f"gcloud compute instances create gpu-od-{short} "
         f"--project={project_id} --zone={zone} "
-        f"--machine-type={spec.default_machine_type}"
+        f"--machine-type={shape.machine_type}{accel_flag} "
+        f"--maintenance-policy=TERMINATE"
     )
 
 
@@ -116,6 +246,8 @@ def run_gpu_hunt(
     geo_constraint: str = "GLOBAL",
     allow_fallback: bool = True,
     gcs_bucket_region: Optional[str] = None,
+    include_capacity_advice: bool = True,
+    include_all_options: bool = False,
 ) -> dict[str, Any]:
     """Execute live read-only GCP GPU inspection across regions/zones."""
     primary_spec = GPU_CATALOG.get(gpu_type)
@@ -127,6 +259,11 @@ def run_gpu_hunt(
         for fb_slug in primary_spec.fallbacks:
             if fb_slug in GPU_CATALOG:
                 target_specs.append((GPU_CATALOG[fb_slug], True))
+
+    shapes_by_slug: dict[str, MachineShape] = {
+        spec.slug: resolve_machine_shape(spec, gpu_count)
+        for spec, _ in target_specs
+    }
 
     # 1. Fetch all regional quotas in one call
     regions_client = compute_v1.RegionsClient()
@@ -159,10 +296,45 @@ def run_gpu_hunt(
     stockouts = _fetch_stockouts_by_zone(project_id)
     idle_res = _fetch_idle_reservations(project_id)
 
+    # 3b. Query GCP Spot Capacity Advisor (compute/beta advice/capacity) on top candidate regions
+    spot_advice: dict[str, dict[str, Any]] = {}
+    probed_spot_regions = 0
+    if include_capacity_advice and consumption_model in ("ANY", "SPOT", "DWS_FLEX_START"):
+        preferred_hubs = {
+            "us-central1": 0,
+            "europe-west1": 1,
+            "europe-west4": 2,
+            "us-east4": 3,
+            "us-west1": 4,
+            "us-east1": 5,
+            "asia-southeast1": 6,
+            "asia-northeast1": 7,
+        }
+        prioritized_tasks: list[tuple[int, int, str, GPUSpec, MachineShape, list[str]]] = []
+        for spec, is_fallback in target_specs:
+            shape = shapes_by_slug[spec.slug]
+            reg_to_zones: dict[str, list[str]] = {}
+            for z in sorted(set(zones_by_gpu.get(spec.slug, []))):
+                reg_to_zones.setdefault(_extract_region_from_zone(z), []).append(z)
+            for reg, reg_zones in reg_to_zones.items():
+                q_map = regional_quotas.get(reg, {})
+                sp_lim, sp_use = q_map.get(spec.spot_quota_metric, (0.0, 0.0))
+                sp_free = max(0.0, sp_lim - sp_use)
+                priority = (0 if not is_fallback else 10) + (0 if sp_free >= shape.total_gpus else 5)
+                hub_rank = preferred_hubs.get(reg, 50)
+                prioritized_tasks.append((priority, hub_rank, reg, spec, shape, reg_zones))
+        prioritized_tasks.sort(key=lambda item: (item[0], item[1], item[2]))
+        spot_advice, probed_spot_regions = _fetch_spot_capacity_advice(
+            project_id,
+            [(reg, spec, shape, zs) for _, _, reg, spec, shape, zs in prioritized_tasks],
+        )
+
     # 4. Score and rank candidate options
     options: list[dict[str, Any]] = []
     for spec, is_fallback in target_specs:
-        for zone in sorted(zones_by_gpu.get(spec.slug, [])):
+        shape = shapes_by_slug[spec.slug]
+        required_gpus = shape.total_gpus
+        for zone in sorted(set(zones_by_gpu.get(spec.slug, []))):
             region = _extract_region_from_zone(zone)
             q_map = regional_quotas.get(region, {})
             od_lim, od_use = q_map.get(spec.od_quota_metric, (0.0, 0.0))
@@ -171,33 +343,41 @@ def run_gpu_hunt(
             sp_free = max(0.0, sp_lim - sp_use)
             zone_stockouts = stockouts.get(zone, 0)
             res_free = idle_res.get(f"{zone}:{spec.slug}", 0)
+            advice_entry = spot_advice.get(f"{zone}:{spec.slug}")
+            spot_obtainability = advice_entry.get("obtainability") if advice_entry else None
+            spot_est_uptime = advice_entry.get("estimated_uptime") if advice_entry else None
 
             # Determine best consumption path
-            if res_free >= gpu_count:
+            if res_free >= required_gpus:
                 path = "RESERVATION"
                 approval_type = "Self-Service (Idle Reservation)"
-                est_hr = round(spec.hourly_ondemand_usd * gpu_count, 2)
+                est_hr = round(spec.hourly_ondemand_usd * required_gpus, 2)
                 score = 98
-            elif consumption_model in ("ANY", "ON_DEMAND") and od_free >= gpu_count:
+            elif consumption_model in ("ANY", "ON_DEMAND") and od_free >= required_gpus:
                 path = "ON_DEMAND"
                 approval_type = "Self-Service (Quota Ready)"
-                est_hr = round(spec.hourly_ondemand_usd * gpu_count, 2)
+                est_hr = round(spec.hourly_ondemand_usd * required_gpus, 2)
                 score = 92
-            elif consumption_model in ("ANY", "SPOT", "DWS_FLEX_START") and sp_free >= gpu_count:
+            elif consumption_model in ("ANY", "SPOT", "DWS_FLEX_START") and sp_free >= required_gpus:
                 path = "DWS_FLEX_START" if consumption_model == "DWS_FLEX_START" else "SPOT"
                 approval_type = "Self-Service (Spot / DWS Quota)"
-                est_hr = round(spec.hourly_spot_usd * gpu_count, 2)
+                est_hr = round(spec.hourly_spot_usd * required_gpus, 2)
                 score = 78
             else:
                 path = "QUOTA_INCREASE_NEEDED"
                 approval_type = "Google Approval Required"
-                est_hr = round(spec.hourly_ondemand_usd * gpu_count, 2)
+                est_hr = round(spec.hourly_ondemand_usd * required_gpus, 2)
                 score = 35
 
             if is_fallback:
                 score -= 18
             if zone_stockouts > 0:
                 score -= min(25, zone_stockouts * 10)
+            if spot_obtainability is not None and path in ("SPOT", "DWS_FLEX_START", "QUOTA_INCREASE_NEEDED"):
+                if spot_obtainability >= 0.8:
+                    score += 6
+                elif spot_obtainability <= 0.2:
+                    score -= 8
             if gcs_bucket_region and gcs_bucket_region != region:
                 egress_warning = f"GCS bucket in {gcs_bucket_region} -> cross-region egress to {region}"
                 score -= 5
@@ -205,22 +385,29 @@ def run_gpu_hunt(
                 egress_warning = None
 
             options.append({
-                "score": max(0, score),
+                "score": max(0, min(100, score)),
                 "region": region,
                 "zone": zone,
                 "gpu_type": spec.slug,
                 "gpu_display": spec.display_name,
                 "is_fallback": is_fallback,
-                "machine_type": spec.default_machine_type,
+                "machine_type": shape.machine_type,
+                "gpus_per_vm": shape.gpus_per_vm,
+                "vm_count": shape.vm_count,
+                "total_gpus": shape.total_gpus,
+                "sizing_note": shape.sizing_note,
                 "consumption_path": path,
                 "approval_type": approval_type,
                 "quota_od_free": od_free,
                 "quota_spot_free": sp_free,
                 "recent_stockouts_48h": zone_stockouts,
+                "spot_obtainability": spot_obtainability,
+                "spot_estimated_uptime": spot_est_uptime,
+                "supports_calendar_mode": spec.supports_calendar_mode,
                 "est_hourly_usd": est_hr,
                 "egress_warning": egress_warning,
-                "cli_command": _build_cli_command(project_id, zone, spec, gpu_count, path),
-                "console_links": _build_console_links(project_id, region, zone, spec),
+                "cli_command": _build_cli_command(project_id, zone, spec, shape, path),
+                "console_links": _build_console_links(project_id, region, zone, spec, shape),
             })
 
     options.sort(key=lambda x: (-x["score"], x["est_hourly_usd"]))
@@ -229,14 +416,25 @@ def run_gpu_hunt(
     ready_self_serve = [o for o in top_options if o["approval_type"].startswith("Self-Service")]
     if ready_self_serve:
         best = ready_self_serve[0]
+        spot_note = ""
+        if best.get("spot_obtainability") is not None:
+            spot_note = f", Spot obtainability: {int(best['spot_obtainability'] * 100)}%"
         diagnosis = (
-            f"Self-service launch available: {best['gpu_display']} in {best['zone']} "
-            f"via {best['consumption_path']} (On-Demand free: {best['quota_od_free']:g}, Spot free: {best['quota_spot_free']:g})."
+            f"Self-service launch available: {best['total_gpus']}x {best['gpu_display']} ({best['vm_count']}x {best['machine_type']}) "
+            f"in {best['zone']} via {best['consumption_path']} "
+            f"(On-Demand free: {best['quota_od_free']:g}, Spot free: {best['quota_spot_free']:g}{spot_note})."
         )
     elif top_options:
+        primary_shape = shapes_by_slug[primary_spec.slug]
+        cal_hint = (
+            " You can also call check_future_capacity to inspect GCP Calendar Mode future reservation windows."
+            if primary_spec.supports_calendar_mode
+            else ""
+        )
         diagnosis = (
-            f"No immediate self-service quota found for {gpu_count}x {primary_spec.display_name} "
-            f"under geo={geo_constraint}. Google approval (Quota Uplift / Future Reservation) required—use the GTM Escalation JSON below."
+            f"No immediate self-service quota found for {primary_shape.total_gpus}x {primary_spec.display_name} "
+            f"({primary_shape.vm_count}x {primary_shape.machine_type}) under geo={geo_constraint}. "
+            f"Google approval (Quota Uplift / Future Reservation) required—use the GTM Escalation JSON below.{cal_hint}"
         )
     else:
         diagnosis = f"No zones found offering {primary_spec.display_name} under geo={geo_constraint}."
@@ -245,14 +443,19 @@ def run_gpu_hunt(
         "project_id": project_id,
         "requested_gpu": gpu_type,
         "gpu_count": gpu_count,
+        "resolved_shape": {
+            "machine_type": shapes_by_slug[primary_spec.slug].machine_type,
+            "vm_count": shapes_by_slug[primary_spec.slug].vm_count,
+            "total_gpus": shapes_by_slug[primary_spec.slug].total_gpus,
+        },
         "geo_constraint": geo_constraint,
         "gcs_bucket_region": gcs_bucket_region,
         "stockout_zones_48h": stockouts,
         "candidate_regions": sorted({o["region"] for o in top_options[:5]}),
-        "notes": "Auto-generated by GCP Capacity Hunter MCP for Google Cloud Account Team capacity intake.",
+        "notes": "Auto-generated by Capacity Hunter MCP for Google Cloud Account Team capacity intake.",
     }
 
-    return {
+    payload: dict[str, Any] = {
         "project_id": project_id,
         "requested": {
             "gpu_type": gpu_type,
@@ -261,9 +464,230 @@ def run_gpu_hunt(
             "geo_constraint": geo_constraint,
             "allow_fallback": allow_fallback,
             "gcs_bucket_region": gcs_bucket_region,
+            "include_capacity_advice": include_capacity_advice,
         },
         "diagnosis": diagnosis,
         "total_candidates_evaluated": len(options),
+        "spot_advisor_summary": {
+            "regions_probed": probed_spot_regions,
+            "zones_scored": len(spot_advice),
+        },
         "top_options": top_options,
         "gtm_escalation_json": escalation_bundle,
+    }
+    if include_all_options:
+        payload["all_options"] = options
+    return payload
+
+
+def _query_calendar_mode_region(
+    project_id: str,
+    region: str,
+    spec: GPUSpec,
+    shape: MachineShape,
+    min_duration_days: int,
+    max_duration_days: int,
+    start_earliest: str,
+    start_latest: str,
+) -> dict[str, Any]:
+    """Queries Compute Engine v1 AdviceClient.calendar_mode for one region."""
+    advice_cli = (
+        f"gcloud compute advice calendar-mode --project={project_id} --region={region} "
+        f"--machine-type={shape.machine_type} --vm-count={shape.vm_count} "
+        f"--duration-range=min={min_duration_days}d,max={max_duration_days}d"
+    )
+    try:
+        client = compute_v1.AdviceClient()
+        spec_req = compute_v1.FutureResourcesSpec(
+            deployment_type="DENSE",
+            target_resources=compute_v1.FutureResourcesSpecTargetResources(
+                specific_sku_resources=compute_v1.FutureResourcesSpecSpecificSKUResources(
+                    machine_type=shape.machine_type,
+                    instance_count=shape.vm_count,
+                ),
+            ),
+            time_range_spec=compute_v1.FlexibleTimeRange(
+                min_duration=f"{min_duration_days * 86400}s",
+                max_duration=f"{max_duration_days * 86400}s",
+                start_time_not_earlier_than=start_earliest,
+                start_time_not_later_than=start_latest,
+            ),
+        )
+        rpc_req = compute_v1.CalendarModeAdviceRpcRequest(
+            project=project_id,
+            region=region,
+            calendar_mode_advice_request_resource=compute_v1.CalendarModeAdviceRequest(
+                future_resources_specs={"spec": spec_req},
+            ),
+        )
+        resp = client.calendar_mode(request=rpc_req)
+    except GoogleAPIError as exc:
+        msg = str(exc)
+        status = "permission_required" if ("403" in msg or "calendarMode" in msg or "Permission" in msg) else "unavailable"
+        hint = (
+            "Grant compute.advice.calendarMode (included in roles/compute.futureReservationUser or Enable Live Provisioning) "
+            "or run the gcloud command below directly under your own GCP user."
+            if status == "permission_required"
+            else "Calendar Mode future availability may require an enterprise billing/allowlisted project or a different region."
+        )
+        return {
+            "region": region,
+            "status": status,
+            "windows": [],
+            "reason": msg,
+            "hint": hint,
+            "advice_cli": advice_cli,
+        }
+    except Exception as exc:
+        return {
+            "region": region,
+            "status": "error",
+            "windows": [],
+            "reason": str(exc),
+            "advice_cli": advice_cli,
+        }
+
+    windows: list[dict[str, Any]] = []
+    for rec in getattr(resp, "recommendations", []) or []:
+        per_spec = getattr(rec, "recommendations_per_spec", {}) or {}
+        for _, item in per_spec.items():
+            raw_loc = str(getattr(item, "location", "") or "")
+            zone = raw_loc.rsplit("/", 1)[-1] if raw_loc else ""
+            start_t = str(getattr(item, "start_time", "") or "")
+            end_t = str(getattr(item, "end_time", "") or "")
+            rec_type = str(getattr(item, "recommendation_type", "") or "")
+            other_locs = {}
+            for loc_k, loc_v in (getattr(item, "other_locations", {}) or {}).items():
+                other_locs[str(loc_k)] = {
+                    "status": str(getattr(loc_v, "status", "") or ""),
+                    "details": str(getattr(loc_v, "details", "") or ""),
+                }
+            fr_cli = (
+                f"gcloud compute future-reservations create fr-{spec.slug.replace('nvidia-', '')} "
+                f"--project={project_id} --zone={zone or region + '-a'} "
+                f"--planning-status=SUBMIT --name-prefix=res-{spec.slug.replace('nvidia-', '')} "
+                f"--total-count={shape.vm_count} --machine-type={shape.machine_type} "
+                f"--start-time={start_t} --end-time={end_t}"
+                if start_t and end_t
+                else None
+            )
+            windows.append({
+                "zone": zone,
+                "start_time": start_t,
+                "end_time": end_t,
+                "recommendation_type": rec_type,
+                "other_locations": other_locs,
+                "future_reservation_cli": fr_cli,
+            })
+
+    return {
+        "region": region,
+        "status": "available" if windows else "no_windows_found",
+        "windows": windows,
+        "advice_cli": advice_cli,
+    }
+
+
+def run_calendar_mode_check(
+    project_id: str,
+    gpu_type: str = "nvidia-h100-80gb",
+    gpu_count: int = 8,
+    region: Optional[str] = None,
+    geo_constraint: str = "GLOBAL",
+    min_duration_days: int = 1,
+    max_duration_days: int = 7,
+    start_window_days: int = 30,
+) -> dict[str, Any]:
+    """Probes GCP Compute Engine Calendar Mode (advice.calendarMode) for future GPU reservation windows."""
+    spec = GPU_CATALOG.get(gpu_type)
+    if not spec:
+        raise ValueError(f"Unsupported gpu_type '{gpu_type}'. Supported: {', '.join(GPU_CATALOG.keys())}")
+    if not spec.supports_calendar_mode:
+        supported_cal = [k for k, v in GPU_CATALOG.items() if v.supports_calendar_mode]
+        raise ValueError(
+            f"GCP Calendar Mode is only supported on high-demand GPU machine types ({', '.join(supported_cal)}), "
+            f"not '{gpu_type}'."
+        )
+    if min_duration_days < 1 or max_duration_days < min_duration_days or max_duration_days > 90:
+        raise ValueError("Duration must satisfy 1 <= min_duration_days <= max_duration_days <= 90.")
+
+    shape = resolve_machine_shape(spec, gpu_count)
+
+    target_regions: list[str] = []
+    if region and region.strip():
+        target_regions = [region.strip()]
+    else:
+        accel_client = compute_v1.AcceleratorTypesClient()
+        agg_req = compute_v1.AggregatedListAcceleratorTypesRequest(
+            project=project_id,
+            filter=f'name="{spec.slug}"',
+        )
+        found_regions: set[str] = set()
+        for scope, scoped in accel_client.aggregated_list(request=agg_req):
+            if not scope.startswith("zones/") or not scoped.accelerator_types:
+                continue
+            reg_name = _extract_region_from_zone(scope.split("/", 1)[1])
+            if _matches_geo(reg_name, geo_constraint):
+                found_regions.add(reg_name)
+        target_regions = sorted(found_regions)[:5]
+
+    now = datetime.now(timezone.utc)
+    # GCP Calendar Mode requires >= 87h lead time for GPU VMs; use 88h for clock-skew safety.
+    start_earliest_dt = now + timedelta(hours=88)
+    start_latest_dt = start_earliest_dt + timedelta(days=max(1, min(start_window_days, 90)))
+    start_earliest = start_earliest_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    start_latest = start_latest_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    results: list[dict[str, Any]] = []
+    if target_regions:
+        with ThreadPoolExecutor(max_workers=min(5, len(target_regions))) as pool:
+            futs = [
+                pool.submit(
+                    _query_calendar_mode_region,
+                    project_id,
+                    reg,
+                    spec,
+                    shape,
+                    min_duration_days,
+                    max_duration_days,
+                    start_earliest,
+                    start_latest,
+                )
+                for reg in target_regions
+            ]
+            for fut in futs:
+                results.append(fut.result())
+
+    available_count = sum(len(r.get("windows") or []) for r in results)
+    if available_count > 0:
+        summary = (
+            f"Found {available_count} Calendar Mode future availability window(s) for "
+            f"{shape.vm_count}x {shape.machine_type} ({shape.total_gpus}x {spec.display_name})."
+        )
+    elif not target_regions:
+        summary = f"No regions found hosting {spec.display_name} under geo={geo_constraint}."
+    else:
+        statuses = sorted({r.get("status", "unknown") for r in results})
+        summary = (
+            f"No immediate Calendar Mode windows returned across {', '.join(target_regions)} "
+            f"(statuses: {', '.join(statuses)}). See per-region details and ready-to-run gcloud commands."
+        )
+
+    return {
+        "project_id": project_id,
+        "gpu_type": spec.slug,
+        "gpu_display": spec.display_name,
+        "machine_type": shape.machine_type,
+        "vm_count": shape.vm_count,
+        "total_gpus": shape.total_gpus,
+        "sizing_note": shape.sizing_note,
+        "search_window": {
+            "start_time_not_earlier_than": start_earliest,
+            "start_time_not_later_than": start_latest,
+            "min_duration_days": min_duration_days,
+            "max_duration_days": max_duration_days,
+        },
+        "summary": summary,
+        "regions_checked": target_regions,
+        "results": results,
     }

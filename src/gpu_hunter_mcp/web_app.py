@@ -12,20 +12,53 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from gpu_hunter_mcp.auth_context import CURRENT_AUTH_EMAIL, resolve_user_email
+from gpu_hunter_mcp.auth_context import CURRENT_AUTH_EMAIL, CURRENT_CALL_SOURCE, resolve_user_email
 from gpu_hunter_mcp.mcp_client_bridge import call_mcp_tool, format_exception_chain, list_mcp_tools
-from gpu_hunter_mcp.mcp_server import mcp
+from gpu_hunter_mcp.mcp_server import is_chat_approval_allowed, mcp
 from gpu_hunter_mcp.oauth_provider import (
     SESSION_COOKIE_NAME,
     create_oauth_router,
     get_external_base_url,
     get_internal_bridge_secret,
+    get_trusted_gateway_sa_email,
     is_email_allowed,
     is_oauth_mode,
+    is_oidc_sso_configured,
     verify_bearer_token,
     verify_session_cookie_value,
+    verify_trusted_gateway_token,
 )
-from gpu_hunter_mcp.schemas import ChatRequest, HuntRequest, ProposeRequestInput
+from gpu_hunter_mcp.schemas import CalendarCheckRequest, ChatRequest, HuntRequest, ProposeRequestInput
+
+
+def is_vertex_chat_enabled() -> bool:
+    return os.getenv("ENABLE_VERTEX_CHAT", "false").strip().lower() == "true"
+
+
+def is_live_provisioning_enabled() -> bool:
+    return os.getenv("ENABLE_LIVE_PROVISIONING", "false").strip().lower() == "true"
+
+
+def _extract_client_bearer(headers: dict[str, str]) -> str:
+    """
+    Extracts the end-user Bearer token safely.
+    When fronted by GCP API Gateway (TRUSTED_GATEWAY_SA_EMAIL set):
+      - API Gateway puts its own IAM OIDC ID token in Authorization, and moves the
+        original client Authorization header to X-Forwarded-Authorization.
+      - We cryptographically verify the outer Authorization belongs to TRUSTED_GATEWAY_SA_EMAIL
+        before trusting X-Forwarded-Authorization, and NEVER treat the gateway's own SA token
+        as an end-user credential.
+    """
+    outer_auth = headers.get("authorization", "")
+    outer_bearer = outer_auth.split(" ", 1)[1].strip() if outer_auth.lower().startswith("bearer ") else ""
+    fwd_auth = headers.get("x-forwarded-authorization", "")
+    fwd_bearer = fwd_auth.split(" ", 1)[1].strip() if fwd_auth.lower().startswith("bearer ") else ""
+
+    trusted_gw = get_trusted_gateway_sa_email()
+    if trusted_gw and outer_bearer and verify_trusted_gateway_token(outer_bearer):
+        return fwd_bearer
+
+    return outer_bearer
 
 
 class MCPAuthAndPathMiddleware:
@@ -71,12 +104,26 @@ class MCPAuthAndPathMiddleware:
                 and hmac.compare_digest(bridge_token, get_internal_bridge_secret())
             )
 
-            if is_internal_bridge or not is_oauth_mode():
-                await self.app(scope, receive, send)
+            if is_internal_bridge:
+                internal_source = headers.get("x-internal-call-source", "web_ui").strip().lower()
+                if internal_source not in ("web_ui", "mcp_client"):
+                    internal_source = "web_ui"
+                src_token = CURRENT_CALL_SOURCE.set(internal_source)
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    CURRENT_CALL_SOURCE.reset(src_token)
                 return
 
-            auth_header = headers.get("authorization", "")
-            bearer_token = auth_header.split(" ", 1)[1].strip() if auth_header.lower().startswith("bearer ") else ""
+            if not is_oauth_mode():
+                src_token = CURRENT_CALL_SOURCE.set("mcp_client")
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    CURRENT_CALL_SOURCE.reset(src_token)
+                return
+
+            bearer_token = _extract_client_bearer(headers)
             token_info = verify_bearer_token(bearer_token) if bearer_token else None
             if not token_info:
                 base = get_external_base_url(scope)
@@ -95,9 +142,11 @@ class MCPAuthAndPathMiddleware:
             state["authenticated_email"] = token_info["email"]
             scope["state"] = state
             ctx_token = CURRENT_AUTH_EMAIL.set(token_info["email"])
+            src_token = CURRENT_CALL_SOURCE.set("mcp_client")
             try:
                 await self.app(scope, receive, send)
             finally:
+                CURRENT_CALL_SOURCE.reset(src_token)
                 CURRENT_AUTH_EMAIL.reset(ctx_token)
             return
 
@@ -125,9 +174,9 @@ class MCPAuthAndPathMiddleware:
                     authenticated_email = candidate
 
         if not authenticated_email:
-            auth_header = headers.get("authorization", "")
-            if auth_header.lower().startswith("bearer "):
-                token_info = verify_bearer_token(auth_header.split(" ", 1)[1].strip())
+            bearer_token = _extract_client_bearer(headers)
+            if bearer_token:
+                token_info = verify_bearer_token(bearer_token)
                 if token_info:
                     authenticated_email = token_info["email"]
 
@@ -158,8 +207,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="GPU Hunter Web UI + MCP Server (Approach B)",
-    version="0.4.0",
+    title="Capacity Hunter Web UI + MCP Server",
+    version="1.0.0",
     lifespan=lifespan,
 )
 
@@ -192,11 +241,20 @@ async def healthz() -> dict[str, str]:
 
 
 @app.get("/api/me")
-async def api_me(request: Request) -> dict[str, str]:
+async def api_me(request: Request) -> dict[str, Any]:
     return {
         "email": resolve_user_email(request),
         "default_project": os.getenv("GOOGLE_CLOUD_PROJECT", ""),
         "auth_mode": "oauth" if is_oauth_mode() else "iam",
+        "sso_enabled": is_oidc_sso_configured(),
+        "vertex_chat_enabled": is_vertex_chat_enabled(),
+        "allow_chat_approval": is_chat_approval_allowed(),
+        "live_provisioning_enabled": is_live_provisioning_enabled(),
+        "access_profile": (
+            "api_gateway"
+            if get_trusted_gateway_sa_email()
+            else ("direct_oauth" if is_oauth_mode() else "iam")
+        ),
     }
 
 
@@ -216,6 +274,15 @@ async def api_hunt(req: HuntRequest) -> dict[str, Any]:
         return {"result": result, "mcp_trace": trace}
     except BaseException as exc:
         raise HTTPException(status_code=500, detail=f"MCP hunt_gpu_capacity failed: {format_exception_chain(exc)}") from exc
+
+
+@app.post("/api/calendar-check")
+async def api_calendar_check(req: CalendarCheckRequest) -> dict[str, Any]:
+    try:
+        result, trace = await call_mcp_tool("check_future_capacity", req.model_dump())
+        return {"result": result, "mcp_trace": trace}
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"MCP check_future_capacity failed: {format_exception_chain(exc)}") from exc
 
 
 @app.get("/api/hunts")
@@ -286,7 +353,17 @@ async def api_delete_request(request_id: str, request: Request) -> dict[str, Any
 
 @app.post("/api/chat")
 async def api_chat(req: ChatRequest, request: Request) -> dict[str, Any]:
+    if not is_vertex_chat_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "In-app Vertex AI Chat is disabled by default so aiplatform.googleapis.com is not required. "
+                "Use Claude or Gemini CLI via MCP, or redeploy with './deploy.sh --with-vertex-chat'."
+            ),
+        )
+
     owner = resolve_user_email(request)
+    target_project = req.project_id.strip() or os.getenv("GOOGLE_CLOUD_PROJECT", "")
     all_trace: list[dict[str, Any]] = []
     try:
         mcp_tools, discovery_trace = await list_mcp_tools()
@@ -304,17 +381,17 @@ async def api_chat(req: ChatRequest, request: Request) -> dict[str, Any]:
     ]
 
     vertex_region = os.getenv("VERTEX_REGION", "global")
-    vertex_project = os.getenv("VERTEX_PROJECT_ID") or req.project_id
+    vertex_project = os.getenv("VERTEX_PROJECT_ID") or target_project
     claude_model = os.getenv("VERTEX_CLAUDE_MODEL", "claude-sonnet-4-6")
 
     client = AnthropicVertex(region=vertex_region, project_id=vertex_project)
     system_prompt = (
-        "You are GPU Hunter for GCP, an expert Cloud GPU capacity assistant running inside the customer's GCP project. "
-        f"The customer's default GCP project_id is '{req.project_id}', and the authenticated user's verified email is '{owner}'. "
-        "Always use MCP tools to inspect real GCP quotas, zones, and stockout logs before answering. "
-        "When the user asks to create or provision GPUs, ALWAYS use 'propose_gpu_provisioning' (with owner_email set to "
-        f"'{owner}') so the request enters AWAITING_APPROVAL in Firestore and the user can explicitly Accept or Decline it in Tab 3. "
-        "NEVER call 'approve_gpu_request' unless the user explicitly types 'approve <request_id>'."
+        "You are Capacity Hunter for GCP, an expert Cloud GPU capacity assistant running inside the customer's GCP project. "
+        f"The customer's default GCP project_id is '{target_project}', and the authenticated user's verified email is '{owner}'. "
+        "Always use MCP tools to inspect real GCP quotas, zones, Spot Capacity Advisor scores, Calendar Mode availability, and stockout logs before answering. "
+        "When the user asks to create or provision GPUs, ALWAYS use 'propose_gpu_provisioning' so the request enters "
+        "AWAITING_APPROVAL in Firestore ($0 spent). NEVER call 'approve_gpu_request' unless the user explicitly confirms the "
+        "machine type, zone, estimated hourly USD cost, and exact resource name."
     )
 
     messages: list[dict[str, Any]] = list(req.history) + [{"role": "user", "content": req.message}]
@@ -357,7 +434,17 @@ async def api_chat(req: ChatRequest, request: Request) -> dict[str, Any]:
                 tool_args = dict(tu.input)
                 if tu.name in ("propose_gpu_provisioning", "list_my_requests", "approve_gpu_request", "decline_gpu_request", "delete_gpu_request"):
                     tool_args["owner_email"] = owner
-                tool_out, call_trace = await call_mcp_tool(tu.name, tool_args)
+                if tu.name == "approve_gpu_request" and not is_chat_approval_allowed():
+                    tool_out = {
+                        "approved": False,
+                        "error": (
+                            "Chat approval is disabled by organization policy (ALLOW_CHAT_APPROVAL=false). "
+                            "Use Tab 3 (Approvals) to click Accept."
+                        ),
+                    }
+                    call_trace = []
+                else:
+                    tool_out, call_trace = await call_mcp_tool(tu.name, tool_args, call_source="mcp_client")
                 all_trace.extend(call_trace)
                 tool_results.append({
                     "type": "tool_result",

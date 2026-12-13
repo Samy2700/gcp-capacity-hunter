@@ -90,15 +90,19 @@ async def call_mcp_tool(
     tool_name: str,
     arguments: dict[str, Any],
     mcp_url: str | None = None,
+    call_source: str = "web_ui",
 ) -> tuple[Any, list[dict[str, Any]]]:
     """Calls a single MCP tool over Streamable HTTP and returns (parsed_output, mcp_trace)."""
     url = mcp_url or get_mcp_url()
     trace: list[dict[str, Any]] = []
     parsed: Any = None
     tool_err: str | None = None
-    headers = {"X-Internal-Bridge-Token": get_internal_bridge_secret()}
+    headers = {
+        "X-Internal-Bridge-Token": get_internal_bridge_secret(),
+        "X-Internal-Call-Source": call_source,
+    }
 
-    async with streamablehttp_client(url, headers=headers, timeout=timedelta(seconds=60)) as (read_stream, write_stream, _):
+    async with streamablehttp_client(url, headers=headers, timeout=timedelta(seconds=110)) as (read_stream, write_stream, _):
         async with ClientSession(read_stream, write_stream) as session:
             t0 = time.perf_counter()
             init_res = await session.initialize()

@@ -5,6 +5,7 @@ import os
 from fastapi import Request
 
 CURRENT_AUTH_EMAIL: ContextVar[str | None] = ContextVar("current_auth_email", default=None)
+CURRENT_CALL_SOURCE: ContextVar[str] = ContextVar("current_call_source", default="mcp_client")
 
 
 def _decode_jwt_email(token: str) -> str | None:

@@ -46,7 +46,7 @@ async def _forward_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
     async with streamablehttp_client(
         CLOUD_RUN_MCP_URL,
         headers=headers,
-        timeout=timedelta(seconds=60),
+        timeout=timedelta(seconds=110),
     ) as (read_stream, write_stream, _):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
@@ -60,20 +60,21 @@ async def _forward_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
             return {"output": "\n".join(texts)}
 
 
-desktop_mcp = FastMCP("GCP-GPU-Hunter-Desktop")
+desktop_mcp = FastMCP("Capacity-Hunter-Desktop")
 
 
 @desktop_mcp.tool()
 async def hunt_gpu_capacity(
-    project_id: str,
+    project_id: str = "",
     gpu_type: str = "nvidia-h100-80gb",
     gpu_count: int = 8,
     consumption_model: Literal["ANY", "ON_DEMAND", "SPOT", "DWS_FLEX_START", "RESERVATION"] = "ANY",
     geo_constraint: Literal["EU", "US", "APAC", "GLOBAL"] = "GLOBAL",
     allow_fallback: bool = True,
     gcs_bucket_region: Optional[str] = None,
+    include_capacity_advice: bool = True,
 ) -> dict:
-    """Inspects GCP quotas, zones, and stockout logs via your private Cloud Run MCP server."""
+    """Inspects GCP quotas, zones, idle reservations, stockout logs, and Spot Capacity Advisor via Cloud Run."""
     return await _forward_tool(
         "hunt_gpu_capacity",
         {
@@ -84,6 +85,34 @@ async def hunt_gpu_capacity(
             "geo_constraint": geo_constraint,
             "allow_fallback": allow_fallback,
             "gcs_bucket_region": gcs_bucket_region,
+            "include_capacity_advice": include_capacity_advice,
+        },
+    )
+
+
+@desktop_mcp.tool()
+async def check_future_capacity(
+    project_id: str = "",
+    gpu_type: str = "nvidia-h100-80gb",
+    gpu_count: int = 8,
+    region: Optional[str] = None,
+    geo_constraint: Literal["EU", "US", "APAC", "GLOBAL"] = "GLOBAL",
+    min_duration_days: int = 1,
+    max_duration_days: int = 7,
+    start_window_days: int = 30,
+) -> dict:
+    """Probes GCP Compute Engine Calendar Mode (advice.calendarMode) for future GPU availability windows."""
+    return await _forward_tool(
+        "check_future_capacity",
+        {
+            "project_id": project_id,
+            "gpu_type": gpu_type,
+            "gpu_count": gpu_count,
+            "region": region,
+            "geo_constraint": geo_constraint,
+            "min_duration_days": min_duration_days,
+            "max_duration_days": max_duration_days,
+            "start_window_days": start_window_days,
         },
     )
 
@@ -96,9 +125,9 @@ async def list_recent_hunts(limit: int = 10) -> dict:
 
 @desktop_mcp.tool()
 async def propose_gpu_provisioning(
-    project_id: str,
     zone: str,
     gpu_type: str,
+    project_id: str = "",
     gpu_count: int = 1,
     provisioning_model: Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"] = "DWS_FLEX_START",
     resource_kind: Literal["VM_INSTANCE", "RESERVATION"] = "VM_INSTANCE",
@@ -121,14 +150,25 @@ async def propose_gpu_provisioning(
 
 @desktop_mcp.tool()
 async def list_my_requests(owner_email: str = "", limit: int = 25) -> dict:
-    """Lists GPU provisioning proposals and provisioned resources belonging to owner_email."""
+    """Lists GPU provisioning proposals and provisioned resources belonging to the authenticated user."""
     return await _forward_tool("list_my_requests", {"owner_email": owner_email, "limit": limit})
 
 
 @desktop_mcp.tool()
-async def approve_gpu_request(request_id: str, owner_email: str = "") -> dict:
-    """Approves an AWAITING_APPROVAL request and provisions the resource in GCP."""
-    return await _forward_tool("approve_gpu_request", {"request_id": request_id, "owner_email": owner_email})
+async def approve_gpu_request(
+    request_id: str,
+    confirm_resource_name: str = "",
+    owner_email: str = "",
+) -> dict:
+    """Approves an AWAITING_APPROVAL request after explicit user confirmation of resource name and cost."""
+    return await _forward_tool(
+        "approve_gpu_request",
+        {
+            "request_id": request_id,
+            "confirm_resource_name": confirm_resource_name,
+            "owner_email": owner_email,
+        },
+    )
 
 
 @desktop_mcp.tool()

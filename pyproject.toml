@@ -1,7 +1,7 @@
 [project]
 name = "gpu-hunter-web-mcp"
-version = "0.1.0"
-description = "Approach B: Customer-hosted MCP Server + Web UI (Form + Claude on Vertex AI Chat) + Firestore + Live MCP Trace."
+version = "1.0.0"
+description = "Capacity Hunter: Customer-hosted GCP GPU capacity discovery, Advice APIs, and approval-gated provisioning MCP Server + Web UI."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -9,11 +9,13 @@ dependencies = [
     "uvicorn[standard]>=0.30.0",
     "mcp>=1.6.0,<2.0.0",
     "anthropic[vertex]>=0.49.0",
+    "google-auth>=2.35.0",
     "google-cloud-compute>=1.19.0",
     "google-cloud-logging>=3.11.0",
     "google-cloud-firestore>=2.19.0",
     "pydantic>=2.9.0",
     "httpx>=0.27.0",
+    "PyJWT[crypto]>=2.8.0",
 ]
 
 [project.optional-dependencies]
