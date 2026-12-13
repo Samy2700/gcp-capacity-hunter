@@ -304,3 +304,57 @@ def delete_gcp_resource(doc: dict[str, Any], wait_timeout_seconds: int = 60) -> 
         return {"gcp_deleted": True, "reason": f"{kind} '{name}' was already deleted in GCP."}
     except GoogleAPIError as exc:
         raise RuntimeError(f"Failed to delete GCP {kind} '{name}' in {zone}: {exc}") from exc
+
+
+def sync_gcp_operation_status(doc: dict[str, Any]) -> dict[str, Any]:
+    """Checks a PROVISIONING request's Compute Engine zone operation or resource state to update Firestore."""
+    status = str(doc.get("status") or "")
+    if status != "PROVISIONING":
+        return {"updated": False, "status": status, "note": f"Request status is '{status}' (not PROVISIONING)."}
+
+    project_id = doc["project_id"]
+    zone = doc["zone"]
+    op_name = str(doc.get("operation_name") or "").strip()
+    kind = doc.get("resource_kind", "VM_INSTANCE")
+    name = str(doc.get("gcp_resource_name") or "").strip()
+
+    if op_name:
+        try:
+            op = compute_v1.ZoneOperationsClient().get(project=project_id, zone=zone, operation=op_name)
+            op_status = str(getattr(op, "status", "") or "").upper()
+            op_err = getattr(op, "error", None)
+            errs = getattr(op_err, "errors", None) if op_err else None
+            if errs:
+                msg = "; ".join(f"{getattr(e, 'code', 'ERROR')}: {getattr(e, 'message', '')}" for e in errs)
+                return {"updated": True, "status": "FAILED", "error": msg}
+            if op_status == "DONE" or str(op_status).endswith("DONE"):
+                return {
+                    "updated": True,
+                    "status": "PROVISIONED",
+                    "operation_note": f"Compute Engine operation '{op_name}' completed.",
+                }
+            return {
+                "updated": False,
+                "status": "PROVISIONING",
+                "operation_note": f"Operation '{op_name}' is still {op_status or 'RUNNING'} in GCP.",
+            }
+        except NotFound:
+            pass
+        except GoogleAPIError as exc:
+            return {"updated": False, "status": "PROVISIONING", "operation_note": f"Could not query operation: {exc}"}
+
+    # Fallback: check whether the target resource exists directly in Compute Engine
+    if name:
+        try:
+            if kind == "RESERVATION":
+                compute_v1.ReservationsClient().get(project=project_id, zone=zone, reservation=name)
+            else:
+                compute_v1.InstancesClient().get(project=project_id, zone=zone, instance=name)
+            return {"updated": True, "status": "PROVISIONED", "operation_note": f"Verified {kind} '{name}' exists in {zone}."}
+        except NotFound:
+            return {"updated": False, "status": "PROVISIONING", "operation_note": f"{kind} '{name}' not yet visible in {zone}."}
+        except GoogleAPIError as exc:
+            return {"updated": False, "status": "PROVISIONING", "operation_note": f"Could not verify resource: {exc}"}
+
+    return {"updated": False, "status": "PROVISIONING", "operation_note": "No operation_name recorded yet."}
+

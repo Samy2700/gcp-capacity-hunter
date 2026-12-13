@@ -9,7 +9,7 @@ output "api_gateway_url" {
 }
 
 output "connector_url" {
-  description = "Remote MCP Connector HTTPS URL for Claude (claude.ai / Desktop / Mobile) and Gemini CLI."
+  description = "Remote MCP Connector HTTPS URL for Claude (claude.ai / Desktop / Mobile) and Gemini Web/Enterprise."
   value = (
     local.use_api_gateway
     ? "https://${google_api_gateway_gateway.gpu_hunter[0].default_hostname}/mcp"
@@ -46,20 +46,6 @@ output "proxy_command" {
   value       = "gcloud run services proxy ${google_cloud_run_v2_service.gpu_hunter.name} --project=${var.project_id} --region=${var.region} --port=8081"
 }
 
-output "claude_code_mcp_add_command" {
-  description = "Command to attach the proxied MCP server directly to Claude Code CLI."
-  value       = "claude mcp add --transport http capacity-hunter http://127.0.0.1:8081/mcp"
-}
-
-output "gemini_cli_mcp_add_command" {
-  description = "Command to attach Capacity Hunter directly to Gemini CLI."
-  value = (
-    local.use_oauth
-    ? "gemini mcp add --transport http capacity-hunter ${local.use_api_gateway ? "https://${google_api_gateway_gateway.gpu_hunter[0].default_hostname}/mcp" : "${google_cloud_run_v2_service.gpu_hunter.uri}/mcp"}"
-    : "gemini mcp add --transport http capacity-hunter http://127.0.0.1:8081/mcp"
-  )
-}
-
 output "access_mode" {
   description = "Active access & compliance profile ('iam', 'api_gateway', or 'direct_oauth')."
   value       = local.effective_access_mode
@@ -73,11 +59,6 @@ output "auth_mode" {
 output "secret_manager_enabled" {
   description = "Whether OAuth secrets are stored in Google Cloud Secret Manager."
   value       = local.use_secret_manager
-}
-
-output "vertex_chat_enabled" {
-  description = "Whether opt-in in-app Vertex AI Chat (aiplatform.googleapis.com) is enabled."
-  value       = var.enable_vertex_chat
 }
 
 output "allow_chat_approval" {

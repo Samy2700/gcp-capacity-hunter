@@ -201,19 +201,6 @@ paths:
       responses:
         "200":
           description: OK
-  /api/mcp/tools:
-    get:
-      summary: List MCP Tools
-      operationId: apiMcpTools
-      responses:
-        "200":
-          description: OK
-    options:
-      summary: CORS preflight
-      operationId: apiMcpToolsOptions
-      responses:
-        "200":
-          description: OK
   /api/hunt:
     post:
       summary: Run GPU Capacity Hunt
@@ -253,6 +240,29 @@ paths:
       responses:
         "200":
           description: OK
+  /api/hunts/{hunt_id}:
+    delete:
+      summary: Delete Saved Hunt Record
+      operationId: apiHuntDelete
+      parameters:
+        - name: hunt_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiHuntDeleteOptions
+      parameters:
+        - name: hunt_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
   /api/requests:
     get:
       summary: List User Provisioning Proposals
@@ -263,6 +273,19 @@ paths:
     options:
       summary: CORS preflight
       operationId: apiRequestsOptions
+      responses:
+        "200":
+          description: OK
+  /api/requests/cleanup:
+    post:
+      summary: Clear Declined and Failed Proposals
+      operationId: apiRequestsCleanup
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiRequestsCleanupOptions
       responses:
         "200":
           description: OK
@@ -325,6 +348,29 @@ paths:
       responses:
         "200":
           description: OK
+  /api/requests/{request_id}/sync:
+    post:
+      summary: Sync Provisioning Operation Status with GCP
+      operationId: apiRequestSync
+      parameters:
+        - name: request_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiRequestSyncOptions
+      parameters:
+        - name: request_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
   /api/requests/{request_id}:
     delete:
       summary: Delete Provisioning Proposal
@@ -345,19 +391,6 @@ paths:
           in: path
           required: true
           type: string
-      responses:
-        "200":
-          description: OK
-  /api/chat:
-    post:
-      summary: Vertex AI Claude Chat Proxy
-      operationId: apiChat
-      responses:
-        "200":
-          description: OK
-    options:
-      summary: CORS preflight
-      operationId: apiChatOptions
       responses:
         "200":
           description: OK

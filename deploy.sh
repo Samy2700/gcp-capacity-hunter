@@ -6,9 +6,11 @@ USE_SSO="false"
 ROTATE_CODE="false"
 SHOW_INFO="false"
 STEP_BY_STEP="false"
-ENABLE_VERTEX_CHAT="false"
 ALLOW_CHAT_APPROVAL="true"
 USERS_ARG=""
+PROJECT_ARG=""
+REGION_ARG=""
+LIVE_ARG=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -18,6 +20,30 @@ while [[ $# -gt 0 ]]; do
       ;;
     --rotate-code)
       ROTATE_CODE="true"
+      shift
+      ;;
+    --project)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --project requires a GCP Project ID"
+        exit 1
+      fi
+      PROJECT_ARG="$2"
+      shift 2
+      ;;
+    --project=*)
+      PROJECT_ARG="${1#*=}"
+      shift
+      ;;
+    --region)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --region requires a GCP region (e.g., europe-west1)"
+        exit 1
+      fi
+      REGION_ARG="$2"
+      shift 2
+      ;;
+    --region=*)
+      REGION_ARG="${1#*=}"
       shift
       ;;
     --users)
@@ -32,6 +58,14 @@ while [[ $# -gt 0 ]]; do
       USERS_ARG="${1#*=}"
       shift
       ;;
+    --live-provisioning)
+      LIVE_ARG="true"
+      shift
+      ;;
+    --read-only)
+      LIVE_ARG="false"
+      shift
+      ;;
     --iam)
       ACCESS_MODE="iam"
       shift
@@ -42,10 +76,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --sso)
       USE_SSO="true"
-      shift
-      ;;
-    --with-vertex-chat)
-      ENABLE_VERTEX_CHAT="true"
       shift
       ;;
     --web-ui-approval-only)
@@ -63,14 +93,17 @@ Usage: ./deploy.sh [options]
 Default (no flags):
   Deploys Private IAM Cloud Run + Governed HTTPS API Gateway + Secret Manager
   and generates a working https://.../mcp URL + Connector Access Code for Claude
-  and Gemini CLI (4 simple prompts, single Pre-Flight Consent Gate).
+  (4 simple prompts, single Pre-Flight Consent Gate).
 
 Optional flags:
+  --project ID            Pre-select target GCP Project ID (skips interactive project menu)
+  --region REGION         Pre-select target GCP region (skips interactive region menu)
+  --users "a@co,b@co"     Authorize one or more comma-separated team emails
+  --read-only             Pre-select Strict Read-Only mode ($0 compute spend risk)
+  --live-provisioning     Pre-select Live VM/Reservation provisioning mode
   --show-info             Display existing Remote MCP URL, Web UI URL & Access Code
   --rotate-code           Generate a fresh 24-character Connector Access Code
-  --users "a@co,b@co"     Authorize multiple comma-separated team emails
   --sso                   Configure Corporate OIDC SSO (Google Workspace / Okta / Entra)
-  --with-vertex-chat      Opt in to Web UI Tab 2 Vertex AI Chat (enables aiplatform.googleapis.com)
   --web-ui-approval-only  Lock live spend approvals to Web Dashboard clicks only (disables chat approval)
   --iam                   Deploy Strict Private IAM only (zero public HTTPS endpoint)
   --direct                Deploy Direct Cloud Run OAuth 2.1 (skip API Gateway)
@@ -265,11 +298,43 @@ read_secret_value() {
   gcloud secrets versions access latest --secret="${secret_id}" --project="${project}" --quiet 2>/dev/null || true
 }
 
-echo "Detecting your GCP projects, regions, and accounts..." >&2
+lookup_gateway_hostname() {
+  local project="$1"
+  local gw_json
+  gw_json="$(gcloud api-gateway gateways list --project="${project}" --format="json" --quiet 2>/dev/null || true)"
+  python3 - "$gw_json" <<'PY'
+import json, sys
 
-DEFAULT_PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
-RAW_PROJECTS="$(gcloud projects list --filter="lifecycleState:ACTIVE" --sort-by=projectId --format="value(projectId,name)" 2>/dev/null || true)"
-PROJECT_OPTIONS="$(python3 - "$DEFAULT_PROJECT" "$RAW_PROJECTS" <<'PY'
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(0)
+try:
+    items = json.loads(raw)
+except Exception:
+    sys.exit(0)
+if isinstance(items, dict):
+    items = items.get("gateways") or []
+for item in items:
+    name = str(item.get("name", ""))
+    if name.endswith("/gateways/capacity-hunter-gw") or "capacity-hunter-gw" in name.rsplit("/", 1)[-1]:
+        host = str(item.get("defaultHostname", "")).strip()
+        if host:
+            print(host)
+            break
+PY
+}
+
+if [[ -z "${PROJECT_ARG}" || -z "${REGION_ARG}" || ( "${SHOW_INFO}" != "true" && -z "${USERS_ARG}" ) ]]; then
+  echo "Detecting your GCP projects, regions, and accounts..." >&2
+fi
+
+if [[ -n "${PROJECT_ARG}" ]]; then
+  PROJECT_ID="${PROJECT_ARG}"
+  echo "1) Target GCP Project: ${PROJECT_ID} (--project)"
+else
+  DEFAULT_PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
+  RAW_PROJECTS="$(gcloud projects list --filter="lifecycleState:ACTIVE" --sort-by=projectId --format="value(projectId,name)" 2>/dev/null || true)"
+  PROJECT_OPTIONS="$(python3 - "$DEFAULT_PROJECT" "$RAW_PROJECTS" <<'PY'
 import sys
 
 default_p = sys.argv[1].strip()
@@ -308,20 +373,24 @@ entries.append("__MANUAL__\tEnter project ID manually...")
 print("\n".join(entries))
 PY
 )"
-
-PROJECT_ID="$(select_from_menu "1) Target GCP Project" "$DEFAULT_PROJECT" "$PROJECT_OPTIONS")"
+  PROJECT_ID="$(select_from_menu "1) Target GCP Project" "$DEFAULT_PROJECT" "$PROJECT_OPTIONS")"
+fi
 if [[ -z "$PROJECT_ID" ]]; then
   echo "Error: GCP Project ID is required."
   exit 1
 fi
 
-DEFAULT_REGION="$(gcloud config get-value run/region 2>/dev/null || true)"
-if [[ -z "$DEFAULT_REGION" ]]; then
-  DEFAULT_REGION="$(gcloud config get-value compute/region 2>/dev/null || true)"
-fi
-DEFAULT_REGION="${DEFAULT_REGION:-europe-west1}"
+if [[ -n "${REGION_ARG}" ]]; then
+  REGION="${REGION_ARG}"
+  echo "2) GCP Region: ${REGION} (--region)"
+else
+  DEFAULT_REGION="$(gcloud config get-value run/region 2>/dev/null || true)"
+  if [[ -z "$DEFAULT_REGION" ]]; then
+    DEFAULT_REGION="$(gcloud config get-value compute/region 2>/dev/null || true)"
+  fi
+  DEFAULT_REGION="${DEFAULT_REGION:-europe-west1}"
 
-REGION_OPTIONS="$(python3 - "$DEFAULT_REGION" <<'PY'
+  REGION_OPTIONS="$(python3 - "$DEFAULT_REGION" <<'PY'
 import sys
 
 default_r = sys.argv[1].strip() or "europe-west1"
@@ -359,9 +428,9 @@ entries.append("__MANUAL__\tEnter region manually...")
 print("\n".join(entries))
 PY
 )"
-
-REGION="$(select_from_menu "2) GCP Region" "$DEFAULT_REGION" "$REGION_OPTIONS")"
-REGION="${REGION:-$DEFAULT_REGION}"
+  REGION="$(select_from_menu "2) GCP Region" "$DEFAULT_REGION" "$REGION_OPTIONS")"
+  REGION="${REGION:-$DEFAULT_REGION}"
+fi
 
 if [[ "${SHOW_INFO}" == "true" ]]; then
   CR_JSON="$(gcloud run services describe gpu-hunter-web-mcp --project="${PROJECT_ID}" --region="${REGION}" --format="json" --quiet 2>/dev/null || true)"
@@ -371,7 +440,7 @@ if [[ "${SHOW_INFO}" == "true" ]]; then
     echo "Run './deploy.sh' to deploy Capacity Hunter."
     exit 1
   fi
-  GW_HOST="$(gcloud api-gateway gateways list --project="${PROJECT_ID}" --filter="name~capacity-hunter-gw" --format="value(defaultHostname)" --quiet 2>/dev/null | head -n 1 || true)"
+  GW_HOST="$(lookup_gateway_hostname "${PROJECT_ID}")"
   SM_PASSCODE="$(read_secret_value "${PROJECT_ID}" "capacity-hunter-oauth-passcode")"
   python3 - "$CR_JSON" "$GW_HOST" "$PROJECT_ID" "$REGION" "$SM_PASSCODE" <<'PY'
 import json, sys
@@ -393,10 +462,12 @@ allowed = envs.get("MCP_ALLOWED_EMAILS", "") or envs.get("DEFAULT_USER_EMAIL", "
 passcode = sm_passcode or envs.get("MCP_OAUTH_PASSCODE", "")
 oidc_client = envs.get("OIDC_CLIENT_ID", "")
 oidc_issuer = envs.get("OIDC_ISSUER_URL", "")
-vertex_chat = envs.get("ENABLE_VERTEX_CHAT", "false")
 chat_approval = envs.get("ALLOW_CHAT_APPROVAL", "true")
 live_prov = envs.get("ENABLE_LIVE_PROVISIONING", "false")
-base_url = f"https://{gw_host}" if gw_host else cr_url
+public_base_env = envs.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+trusted_gw_sa = envs.get("TRUSTED_GATEWAY_SA_EMAIL", "").strip()
+is_gw = bool(gw_host or public_base_env or trusted_gw_sa)
+base_url = f"https://{gw_host}" if gw_host else (public_base_env or cr_url)
 secret_storage = "Google Cloud Secret Manager" if ("MCP_OAUTH_PASSCODE" in secret_backed or "MCP_SESSION_SECRET" in secret_backed) else "Cloud Run env vars (legacy)"
 
 print("")
@@ -409,25 +480,24 @@ if auth_mode == "iam":
     print(f"  MCP Endpoint:         {cr_url}/mcp/")
     print(f"  Authorized User(s):   {allowed}")
     print(f"  Live Provisioning:    {live_prov} (chat approval: {chat_approval})")
-    print(f"  Vertex AI Chat Tab 2: {vertex_chat}")
     print(f"  Web UI Proxy Command: gcloud run services proxy gpu-hunter-web-mcp --project={project_id} --region={region} --port=8081")
 else:
-    profile = "api_gateway (Zero-Trust Gateway -> Private IAM Cloud Run)" if gw_host else "direct_oauth"
+    profile = "api_gateway (Zero-Trust Gateway -> Private IAM Cloud Run)" if is_gw else "direct_oauth"
     print(f"  Access Mode:           {profile}")
-    print(f"  Web Dashboard URL:     {base_url}")
     print(f"  Remote MCP URL:        {base_url}/mcp")
-    print(f"  Private Cloud Run:     {cr_url}")
+    print(f"  Web Dashboard URL:     {base_url}")
+    if is_gw:
+        print("  Cloud Run Backend:     gpu-hunter-web-mcp (IAM-private; always connect via API Gateway above)")
+    else:
+        print(f"  Cloud Run URL:         {cr_url}")
     print(f"  Authorized User(s):    {allowed}")
     print(f"  Secret Storage:        {secret_storage}")
     print(f"  Live Provisioning:     {live_prov} (chat approval: {chat_approval})")
-    print(f"  Vertex AI Chat Tab 2:  {vertex_chat}")
     if oidc_client:
         print(f"  Identity Verification: Corporate OIDC SSO ({oidc_issuer})")
         print(f"  OIDC Redirect URI:     {base_url}/oauth/idp/callback")
     if passcode:
         print(f"  Connector Access Code: {passcode}")
-    print("")
-    print(f"  Gemini CLI command:    gemini mcp add --transport http capacity-hunter {base_url}/mcp")
 print("========================================================")
 PY
   exit 0
@@ -511,16 +581,28 @@ USER_EMAIL="$(printf '%s\n' "$PARSED_USERS" | sed -n '1p')"
 AUTHORIZED_EMAILS_DISPLAY="$(printf '%s\n' "$PARSED_USERS" | sed -n '2p')"
 AUTHORIZED_MEMBERS_HCL="$(printf '%s\n' "$PARSED_USERS" | sed -n '3p')"
 
-read -rp "4) Enable live VM/Reservation provisioning? (y/N — default N = Read-Only): " INPUT_LIVE
-if is_yes "$INPUT_LIVE"; then
+if [[ "${LIVE_ARG}" == "true" ]]; then
   ENABLE_LIVE="true"
+  echo "4) Live VM/Reservation provisioning: ENABLED (--live-provisioning)"
+elif [[ "${LIVE_ARG}" == "false" ]]; then
+  ENABLE_LIVE="false"
+  echo "4) Live VM/Reservation provisioning: DISABLED (--read-only)"
+else
+  read -rp "4) Enable live VM/Reservation provisioning? (y/N — default N = Read-Only): " INPUT_LIVE
+  if is_yes "$INPUT_LIVE"; then
+    ENABLE_LIVE="true"
+  else
+    ENABLE_LIVE="false"
+  fi
+fi
+
+if [[ "${ENABLE_LIVE}" == "true" ]]; then
   if [[ "${ALLOW_CHAT_APPROVAL}" == "true" ]]; then
     echo "   -> Mode: LIVE PROVISIONING ENABLED (requires explicit confirmation in chat or Accept in Web UI)"
   else
     echo "   -> Mode: LIVE PROVISIONING ENABLED (Web Dashboard Accept only — chat approval locked)"
   fi
 else
-  ENABLE_LIVE="false"
   echo "   -> Mode: STRICT READ-ONLY (Safe default, \$0 compute spend risk)"
 fi
 
@@ -632,20 +714,14 @@ fi
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/gpu-hunter/gpu-hunter-web-mcp:latest"
 
 SA_ROLES_LIST="roles/compute.viewer, roles/logging.viewer, roles/datastore.user"
-if [[ "${ENABLE_VERTEX_CHAT}" == "true" ]]; then
-  SA_ROLES_LIST="${SA_ROLES_LIST}, roles/aiplatform.user"
-fi
 if [[ "${ENABLE_LIVE}" == "true" ]]; then
   SA_ROLES_DESC="${SA_ROLES_LIST}, roles/compute.instanceAdmin.v1, roles/compute.futureReservationUser"
 else
   SA_ROLES_DESC="${SA_ROLES_LIST} (Strict Read-Only)"
 fi
 
-# Calculate exact API count: 2 bootstrap + 7 core + optional vertex + optional secretmanager + optional 3 API Gateway
+# Calculate exact API count: 2 bootstrap + 7 core + optional secretmanager + optional 3 API Gateway
 API_COUNT=9
-if [[ "${ENABLE_VERTEX_CHAT}" == "true" ]]; then
-  API_COUNT=$((API_COUNT + 1))
-fi
 if [[ "${ACCESS_MODE}" != "iam" ]]; then
   API_COUNT=$((API_COUNT + 1))
 fi
@@ -676,9 +752,6 @@ echo "    - run.googleapis.com                   (host Cloud Run Web UI & /mcp e
 echo "    - iam.googleapis.com                   (create least-privilege service account(s))"
 echo "    - artifactregistry.googleapis.com      (store project-owned container image)"
 echo "    - cloudbuild.googleapis.com            (remote container build fallback if local docker push fails)"
-if [[ "${ENABLE_VERTEX_CHAT}" == "true" ]]; then
-  echo "    - aiplatform.googleapis.com            (opt-in Web UI Tab 2 Claude on Vertex AI chat)"
-fi
 if [[ "${ACCESS_MODE}" != "iam" ]]; then
   echo "    - secretmanager.googleapis.com         (store OAuth secrets outside plaintext Cloud Run env vars)"
 fi
@@ -702,7 +775,6 @@ if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
   echo "    - GCP API Gateway:         capacity-hunter-gw (strict OpenAPI path allowlist)"
 fi
 echo "    - Access Mode:             ${ACCESS_DESC}"
-echo "    - Vertex AI Chat (Tab 2):  ${ENABLE_VERTEX_CHAT} (opt-in via --with-vertex-chat)"
 echo "    - Chat Spend Approval:     ${ALLOW_CHAT_APPROVAL} (pass --web-ui-approval-only to lock to Web UI clicks)"
 echo "    - Container Build:         Docker build & push to Artifact Registry (auto-fallback to Cloud Build in '${PROJECT_ID}' if needed)"
 echo ""
@@ -721,7 +793,7 @@ fi
 
 PUBLIC_BASE_URL=""
 if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
-  EXISTING_GW_HOST="$(gcloud api-gateway gateways list --project="${PROJECT_ID}" --filter="name~capacity-hunter-gw" --format="value(defaultHostname)" --quiet 2>/dev/null | head -n 1 || true)"
+  EXISTING_GW_HOST="$(lookup_gateway_hostname "${PROJECT_ID}")"
   if [[ -n "${EXISTING_GW_HOST}" ]]; then
     PUBLIC_BASE_URL="https://${EXISTING_GW_HOST}"
   fi
@@ -733,7 +805,6 @@ build_tf_vars() {
     -var="region=${REGION}"
     -var="image_uri=${IMAGE_URI}"
     -var="enable_live_provisioning=${ENABLE_LIVE}"
-    -var="enable_vertex_chat=${ENABLE_VERTEX_CHAT}"
     -var="allow_chat_approval=${ALLOW_CHAT_APPROVAL}"
     -var="use_secret_manager=true"
     -var="access_mode=${ACCESS_MODE}"
@@ -915,10 +986,6 @@ if [[ "${ACCESS_MODE}" == "api_gateway" || "${ACCESS_MODE}" == "direct_oauth" ]]
     echo "     5. In the popup, enter your authorized email + the Connector Access Code above."
   fi
   echo ""
-  echo "  -> Connect to Gemini CLI:"
-  echo "     gemini mcp add --transport http capacity-hunter ${CONNECTOR_URL}"
-  echo "     Then launch 'gemini' and run '/mcp auth capacity-hunter' to complete OAuth sign-in."
-  echo ""
   echo "  -> Forgot your URL or Access Code later? Run: ./deploy.sh --show-info"
 else
   echo "  Access Mode:       Strict Private IAM (Zero public endpoint)"
@@ -929,7 +996,7 @@ else
   echo "     gcloud run services proxy gpu-hunter-web-mcp --project=${PROJECT_ID} --region=${REGION} --port=8081"
   echo "     Then open http://127.0.0.1:8081 in Chrome."
   echo ""
-  echo "  -> Connect Claude Desktop, Claude Code & Gemini CLI via gcloud IAM:"
+  echo "  -> Connect Claude Desktop via gcloud IAM:"
   echo "     ./connect_claude.sh ${CLOUD_RUN_URL}"
 fi
 echo "========================================================"

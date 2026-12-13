@@ -57,6 +57,13 @@ def test_ui_root_serves_rebranded_hardened_html() -> None:
     assert resp.status_code == 200
     assert "Capacity Hunter" in resp.text
     assert "Approach B" not in resp.text
-    assert "Live MCP Protocol Exchange" in resp.text
+    assert "1. My Proposals &amp; Approvals" in resp.text
+    assert "2. GPU Capacity Hunt" in resp.text
+    assert resp.text.index("1. My Proposals &amp; Approvals") < resp.text.index("2. GPU Capacity Hunt")
+    assert "Live MCP Protocol Exchange" not in resp.text
+    assert "Vertex AI Chat" not in resp.text
     assert "escapeHtml" in resp.text
     assert 'action="/logout"' in resp.text
+
+    assert client.post("/api/chat", json={"message": "Find H100 GPUs"}).status_code == 404
+    assert client.get("/api/mcp/tools").status_code == 404

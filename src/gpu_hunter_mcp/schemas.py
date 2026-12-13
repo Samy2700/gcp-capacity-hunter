@@ -24,12 +24,6 @@ class CalendarCheckRequest(BaseModel):
     start_window_days: int = Field(default=30, ge=1, le=90)
 
 
-class ChatRequest(BaseModel):
-    message: str = Field(..., min_length=1)
-    project_id: str = Field(default="")
-    history: list[dict] = Field(default_factory=list)
-
-
 class ProposeRequestInput(BaseModel):
     project_id: str = Field(default="")
     zone: str = Field(..., min_length=1)
@@ -37,3 +31,7 @@ class ProposeRequestInput(BaseModel):
     gpu_count: int = Field(default=1, ge=1)
     provisioning_model: Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"] = "DWS_FLEX_START"
     resource_kind: Literal["VM_INSTANCE", "RESERVATION"] = "VM_INSTANCE"
+
+
+class DeclineRequestInput(BaseModel):
+    reason: str = Field(default="", max_length=300)

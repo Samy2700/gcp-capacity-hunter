@@ -27,24 +27,6 @@ variable "firestore_database_id" {
   default     = "gpu-hunter"
 }
 
-variable "enable_vertex_chat" {
-  description = "Opt-in toggle for in-app Web UI Tab 2 (Claude on Vertex AI Chat). When false (default), aiplatform.googleapis.com and roles/aiplatform.user are not enabled."
-  type        = bool
-  default     = false
-}
-
-variable "vertex_region" {
-  description = "Vertex AI endpoint region for Claude models when enable_vertex_chat is true (e.g., global, us-east5, europe-west1)."
-  type        = string
-  default     = "global"
-}
-
-variable "claude_model" {
-  description = "Vertex AI Model Garden Claude model ID when enable_vertex_chat is true."
-  type        = string
-  default     = "claude-sonnet-4-6"
-}
-
 variable "image_uri" {
   description = "Container image URI for gpu-hunter-web-mcp."
   type        = string
