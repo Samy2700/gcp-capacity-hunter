@@ -125,6 +125,18 @@ echo "  100% inside your GCP project. Zero external data flow."
 echo "========================================================"
 echo ""
 
+for required_cmd in gcloud python3; do
+  if ! command -v "$required_cmd" >/dev/null 2>&1; then
+    echo "Error: Required CLI '${required_cmd}' not found in PATH."
+    exit 1
+  fi
+done
+if [[ "${SHOW_INFO}" != "true" ]] && ! command -v terraform >/dev/null 2>&1; then
+  echo "Error: Required CLI 'terraform' (>= 1.5.0) not found in PATH."
+  echo "Install Terraform (or run ./deploy.sh from Google Cloud Shell, where Terraform is pre-installed)."
+  exit 1
+fi
+
 is_yes() {
   local lower
   lower="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
@@ -968,7 +980,11 @@ wait_for_artifact_registry() {
     fi
     sleep 3
   done
-  return 0
+  echo ""
+  echo "Error: Artifact Registry repository 'gpu-hunter' was not found in '${PROJECT_ID}' (${REGION}) after Step 1."
+  echo "Step 1 Terraform apply may have been cancelled or did not create the repository."
+  echo "Aborting before Step 2 to avoid a guaranteed Docker / Cloud Build push failure."
+  return 1
 }
 
 run_cloud_build_with_consent() {
