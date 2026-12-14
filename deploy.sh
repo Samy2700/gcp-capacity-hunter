@@ -324,6 +324,53 @@ for item in items:
 PY
 }
 
+lookup_gateway_info() {
+  local project="$1"
+  local gw_json
+  gw_json="$(gcloud api-gateway gateways list --project="${project}" --format="json" --quiet 2>/dev/null || true)"
+  python3 - "$gw_json" <<'PY'
+import json, sys
+
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(0)
+try:
+    items = json.loads(raw)
+except Exception:
+    sys.exit(0)
+if isinstance(items, dict):
+    items = items.get("gateways") or []
+for item in items:
+    name = str(item.get("name", ""))
+    parts = name.split("/")
+    if len(parts) >= 6 and (parts[-1] == "capacity-hunter-gw" or "capacity-hunter-gw" in parts[-1]):
+        loc = parts[3]
+        state = str(item.get("state", "")).strip()
+        host = str(item.get("defaultHostname", "")).strip()
+        print(f"{loc}\t{state}\t{host}")
+        break
+PY
+}
+
+wait_for_active_gateway() {
+  local project="$1"
+  local attempt gw_info gw_loc gw_state gw_host
+  for attempt in $(seq 1 60); do
+    gw_info="$(lookup_gateway_info "${project}")"
+    [[ -z "${gw_info}" ]] && return 0
+    IFS=$'\t' read -r gw_loc gw_state gw_host <<<"${gw_info}"
+    if [[ "${gw_state}" == "CREATING" || "${gw_state}" == "UPDATING" ]]; then
+      if [[ "${attempt}" -eq 1 || $((attempt % 4)) -eq 0 ]]; then
+        echo "  Waiting for GCP API Gateway 'capacity-hunter-gw' (${gw_loc}) to finish ${gw_state}..."
+      fi
+      sleep 15
+    else
+      return 0
+    fi
+  done
+  return 0
+}
+
 if [[ -z "${PROJECT_ARG}" || -z "${REGION_ARG}" || ( "${SHOW_INFO}" != "true" && -z "${USERS_ARG}" ) ]]; then
   echo "Detecting your GCP projects, regions, and accounts..." >&2
 fi
@@ -827,6 +874,7 @@ if [[ "${STEP_BY_STEP}" == "true" ]]; then
 fi
 
 refresh_gcp_token() {
+  unset GOOGLE_OAUTH_ACCESS_TOKEN
   GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)"
   if [[ -z "${GOOGLE_OAUTH_ACCESS_TOKEN}" ]]; then
     echo "Error: Could not obtain gcloud access token. Run 'gcloud auth login' first."
@@ -841,6 +889,70 @@ tf_import_if_missing() {
   if ! terraform state show "$addr" >/dev/null 2>&1; then
     terraform import "${TF_VARS[@]}" "$addr" "$import_id" >/dev/null 2>&1 || true
   fi
+}
+
+sync_api_gateway_tf_state() {
+  if [[ "${ACCESS_MODE}" != "api_gateway" ]]; then
+    return 0
+  fi
+  tf_import_if_missing \
+    "google_api_gateway_api.gpu_hunter[0]" \
+    "projects/${PROJECT_ID}/locations/global/apis/capacity-hunter-api"
+
+  local gw_info gw_loc gw_state gw_host
+  gw_info="$(lookup_gateway_info "${PROJECT_ID}")"
+  if [[ -n "${gw_info}" ]]; then
+    IFS=$'\t' read -r gw_loc gw_state gw_host <<<"${gw_info}"
+    if [[ "${gw_state}" == "CREATING" || "${gw_state}" == "UPDATING" ]]; then
+      wait_for_active_gateway "${PROJECT_ID}"
+      gw_info="$(lookup_gateway_info "${PROJECT_ID}")"
+      IFS=$'\t' read -r gw_loc gw_state gw_host <<<"${gw_info}"
+    fi
+    if [[ "${gw_state}" == "ACTIVE" && -n "${gw_loc}" ]]; then
+      # If an earlier mid-poll 401 left a healthy ACTIVE gateway tainted, untaint it to avoid a 10-min recreate
+      terraform untaint 'google_api_gateway_gateway.gpu_hunter[0]' >/dev/null 2>&1 || true
+      tf_import_if_missing \
+        "google_api_gateway_gateway.gpu_hunter[0]" \
+        "projects/${PROJECT_ID}/locations/${gw_loc}/gateways/capacity-hunter-gw"
+    fi
+  fi
+}
+
+run_terraform_apply_with_token_retry() {
+  local attempt tf_err tf_rc
+  for attempt in 1 2 3; do
+    tf_err="$(mktemp /tmp/capacity-hunter-tf-err.XXXXXX.log)"
+    set +e
+    terraform apply "$@" 2>"${tf_err}"
+    tf_rc=$?
+    set -e
+
+    if [[ -s "${tf_err}" ]]; then
+      cat "${tf_err}" >&2
+    fi
+
+    if [[ "${tf_rc}" -eq 0 ]]; then
+      rm -f "${tf_err}"
+      return 0
+    fi
+
+    if [[ "${attempt}" -lt 3 ]] && grep -qiE "Error 401|ACCESS_TOKEN_TYPE_UNSUPPORTED|ACCESS_TOKEN_EXPIRED|invalid authentication credentials|Invalid Credentials|oauth2/google: invalid token" "${tf_err}"; then
+      rm -f "${tf_err}"
+      echo ""
+      echo "OAuth access token expired mid-apply (common during 5-10 min API Gateway creation)."
+      echo "Refreshing credentials and resuming automatically (retry ${attempt}/2)..."
+      if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
+        wait_for_active_gateway "${PROJECT_ID}"
+      fi
+      refresh_gcp_token
+      sync_api_gateway_tf_state
+      continue
+    fi
+
+    rm -f "${tf_err}"
+    return "${tf_rc}"
+  done
+  return 1
 }
 
 wait_for_artifact_registry() {
@@ -991,14 +1103,15 @@ if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
   tf_import_if_missing \
     "google_service_account.apigw_sa[0]" \
     "projects/${PROJECT_ID}/serviceAccounts/gpu-hunter-apigw-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+  sync_api_gateway_tf_state
 fi
 # Apply SA IAM role changes first so toggling roles (e.g. v0.5 -> v1.0) never collides with API Gateway create_before_destroy
 if terraform state list 2>/dev/null | grep -q '^google_project_iam_member\.sa_roles'; then
-  terraform apply ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} \
+  run_terraform_apply_with_token_retry ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} \
     -target=google_project_iam_member.sa_roles \
     "${TF_VARS[@]}"
 fi
-if ! terraform apply ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} "${TF_VARS[@]}"; then
+if ! run_terraform_apply_with_token_retry ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} "${TF_VARS[@]}"; then
   popd >/dev/null
   if [[ "${ACCESS_MODE}" == "direct_oauth" ]]; then
     echo ""
@@ -1024,7 +1137,7 @@ if [[ "${ACCESS_MODE}" == "api_gateway" && -n "${API_GATEWAY_URL}" && "${PUBLIC_
   PUBLIC_BASE_URL="${API_GATEWAY_URL}"
   build_tf_vars
   refresh_gcp_token
-  terraform apply ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} -target=google_cloud_run_v2_service.gpu_hunter "${TF_VARS[@]}"
+  run_terraform_apply_with_token_retry ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} -target=google_cloud_run_v2_service.gpu_hunter "${TF_VARS[@]}"
 fi
 popd >/dev/null
 
