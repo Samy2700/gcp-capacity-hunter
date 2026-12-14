@@ -6,6 +6,7 @@ __pycache__/
 dist/
 build/
 .terraform/
+*.terraform.lock.hcl
 *.tfstate
 *.tfstate.*
 .claude.json
