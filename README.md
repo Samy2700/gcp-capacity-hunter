@@ -34,7 +34,7 @@ Choose **Google Cloud Shell** (easiest, zero local setup) or your own **local/ex
 ### Step 2: Deploy into Your GCP Project
 
 ```bash
-git clone https://github.com/cloud-gtm/gcp-capacity-hunter.git
+git clone https://github.com/Samy2700/gcp-capacity-hunter.git
 cd gcp-capacity-hunter
 ./deploy.sh
 ```

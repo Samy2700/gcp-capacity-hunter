@@ -4,7 +4,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/cloud-gtm/gcp-capacity-hunter.git",
+        "git+https://github.com/Samy2700/gcp-capacity-hunter.git",
         "gpu-hunter-desktop"
       ],
       "env": {
