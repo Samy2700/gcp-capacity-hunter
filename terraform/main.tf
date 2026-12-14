@@ -448,6 +448,7 @@ resource "google_project_service" "apigw_managed_service" {
 
   depends_on = [
     google_api_gateway_api.gpu_hunter,
+    google_api_gateway_api_config.gpu_hunter,
   ]
 }
 
