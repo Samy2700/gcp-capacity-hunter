@@ -843,6 +843,22 @@ tf_import_if_missing() {
   fi
 }
 
+wait_for_artifact_registry() {
+  local attempt
+  for attempt in 1 2 3 4 5 6; do
+    if gcloud artifacts repositories describe gpu-hunter \
+      --project="${PROJECT_ID}" \
+      --location="${REGION}" >/dev/null 2>&1; then
+      return 0
+    fi
+    if [[ "${attempt}" -eq 1 ]]; then
+      echo "Waiting for Artifact Registry repository 'gpu-hunter' in '${REGION}' to propagate..."
+    fi
+    sleep 3
+  done
+  return 0
+}
+
 run_cloud_build_with_consent() {
   if [[ "${STEP_BY_STEP}" == "true" ]]; then
     read -rp "Submit container build to Cloud Build inside '${PROJECT_ID}'? (y/N): " CONFIRM_CLOUDBUILD
@@ -853,7 +869,51 @@ run_cloud_build_with_consent() {
   else
     echo "Falling back to Cloud Build inside '${PROJECT_ID}' (already approved in Pre-Flight)..."
   fi
-  gcloud builds submit --project "${PROJECT_ID}" --tag "${IMAGE_URI}" .
+
+  local CB_CFG CB_ERR CB_RC
+  CB_CFG="$(mktemp /tmp/capacity-hunter-cloudbuild.XXXXXX.yaml)"
+  CB_ERR="$(mktemp /tmp/capacity-hunter-cb-err.XXXXXX.log)"
+
+  cat > "${CB_CFG}" <<'EOF'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['build', '-t', '${_IMAGE_URI}', '.']
+images:
+  - '${_IMAGE_URI}'
+options:
+  logging: CLOUD_LOGGING_ONLY
+EOF
+
+  echo "Submitting Cloud Build in '${REGION}' (logs stored in Cloud Logging; VPC-SC compatible)..."
+  set +e
+  gcloud builds submit \
+    --project "${PROJECT_ID}" \
+    --region "${REGION}" \
+    --default-buckets-behavior=regional-user-owned-bucket \
+    --config "${CB_CFG}" \
+    --substitutions="_IMAGE_URI=${IMAGE_URI}" \
+    --suppress-logs \
+    . 2> >(tee "${CB_ERR}" >&2)
+  CB_RC=$?
+  set -e
+
+  if [[ "${CB_RC}" -ne 0 ]] && grep -qiE "INVALID_ARGUMENT|unsupported|not supported|unrecognized arguments|location" "${CB_ERR}"; then
+    echo "Regional Cloud Build (${REGION}) unavailable or unsupported by current gcloud/region; retrying via global Cloud Build (CLOUD_LOGGING_ONLY)..."
+    set +e
+    gcloud builds submit \
+      --project "${PROJECT_ID}" \
+      --config "${CB_CFG}" \
+      --substitutions="_IMAGE_URI=${IMAGE_URI}" \
+      --suppress-logs \
+      .
+    CB_RC=$?
+    set -e
+  fi
+
+  rm -f "${CB_CFG}" "${CB_ERR}"
+  if [[ "${CB_RC}" -ne 0 ]]; then
+    exit "${CB_RC}"
+  fi
 }
 
 echo ""
@@ -873,11 +933,23 @@ popd >/dev/null
 
 echo ""
 echo "[Step 2/3] Building & pushing container image inside your project..."
+wait_for_artifact_registry
 if command -v docker >/dev/null 2>&1; then
   gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-  if ! (docker build -t "${IMAGE_URI}" . && docker push "${IMAGE_URI}"); then
+  if docker build -t "${IMAGE_URI}" .; then
+    if ! docker push "${IMAGE_URI}"; then
+      echo ""
+      echo "Initial docker push failed; waiting 5s for Artifact Registry propagation and retrying once..."
+      sleep 5
+      if ! docker push "${IMAGE_URI}"; then
+        echo ""
+        echo "Local docker push failed (this can happen in Cloud Shell)."
+        run_cloud_build_with_consent
+      fi
+    fi
+  else
     echo ""
-    echo "Local docker push failed (this can happen in Cloud Shell)."
+    echo "Local docker build failed; switching to remote build..."
     run_cloud_build_with_consent
   fi
 else

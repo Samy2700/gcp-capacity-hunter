@@ -59,6 +59,16 @@ cd gcp-capacity-hunter
 
 ---
 
+## Example Prompts (Claude)
+
+* *"Find where I can get 8x H100 GPUs in Europe with good Spot obtainability and check my quota."*
+* *"Look for 4x L4 GPUs in the US and compare On-Demand vs. Spot options."*
+* *"No immediate H100 stock—check Calendar Mode for a 7-day reservation window starting in the next 30 days."*
+* *"Propose 1x L4 VM in the best European zone (do not approve it yet)."*
+* *"Show my pending GPU proposals and their current status."*
+
+---
+
 ## Security, Flags & Cost
 
 * **Default Security (`13` APIs):** IAM-private Cloud Run (`invoker_iam_disabled = false`, zero `allUsers`), fronted by GCP API Gateway (`x-google-allow: configured`), OAuth 2.1 + PKCE (`S256`) + DCR/CIMD, secrets in Secret Manager (`roles/secretmanager.secretAccessor` per secret), and an isolated `gcp-capacity-hunter` Firestore Native DB.
