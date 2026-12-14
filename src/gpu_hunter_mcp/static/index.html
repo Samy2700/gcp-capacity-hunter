@@ -3,28 +3,34 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Capacity Hunter — GCP GPU Capacity & Provisioning</title>
+  <title>Capacity Hunter — GCP GPU Proposals &amp; Capacity Discovery</title>
   <style>
     :root {
-      --bg: #f8fafd;
+      --bg: #f6f8fc;
       --card: #ffffff;
-      --border: #dadce0;
-      --text: #202124;
-      --muted: #5f6368;
-      --blue: #1a73e8;
-      --green: #1e8e3e;
-      --amber: #b06000;
-      --red: #d93025;
-      --purple: #9334e6;
-      --code-bg: #1e1f22;
-      --code-text: #e8eaed;
+      --subtle: #f1f4f9;
+      --border: #dce2ec;
+      --text: #172030;
+      --muted: #5a6578;
+      --blue: #1a56db;
+      --blue-soft: #eaf1ff;
+      --green: #16794c;
+      --green-soft: #e6f5ee;
+      --amber: #a85a00;
+      --amber-soft: #fef4e2;
+      --red: #c92a2a;
+      --red-soft: #fdecec;
+      --slate-soft: #edf1f7;
+      --code-bg: #161b26;
+      --code-text: #e6edf7;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: "Google Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
       background: var(--bg);
       color: var(--text);
+      line-height: 1.45;
     }
     header {
       background: #ffffff;
@@ -36,73 +42,171 @@
       gap: 12px;
       flex-wrap: wrap;
     }
-    header h1 { margin: 0; font-size: 18px; color: var(--blue); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    header span.subtitle { font-size: 12px; color: var(--muted); }
-    .header-actions { display: flex; align-items: center; gap: 8px; }
+    header h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    header span.subtitle {
+      display: block;
+      margin-top: 2px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .badge {
-      display: inline-block;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
       padding: 3px 9px;
-      border-radius: 12px;
+      border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
+      white-space: nowrap;
     }
-    .badge-green { background: #e6f4ea; color: var(--green); }
-    .badge-amber { background: #fef7e0; color: var(--amber); }
-    .badge-red { background: #fce8e6; color: var(--red); }
-    .badge-purple { background: #f3e8fd; color: var(--purple); }
-    .badge-blue { background: #e8f0fe; color: var(--blue); }
-    .layout {
-      display: grid;
-      grid-template-columns: 1.5fr 1fr;
-      gap: 16px;
-      padding: 16px 24px;
-      max-width: 1560px;
+    .badge-green { background: var(--green-soft); color: var(--green); }
+    .badge-amber { background: var(--amber-soft); color: var(--amber); }
+    .badge-red { background: var(--red-soft); color: var(--red); }
+    .badge-blue { background: var(--blue-soft); color: var(--blue); }
+    .badge-neutral { background: var(--slate-soft); color: var(--muted); }
+
+    .container {
+      max-width: 1280px;
       margin: 0 auto;
-    }
-    @media (max-width: 1100px) {
-      .layout { grid-template-columns: 1fr; }
+      padding: 20px 24px 48px;
     }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 16px;
+      border-radius: 12px;
+      padding: 20px;
       margin-bottom: 16px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
     }
     .tabs {
       display: flex;
       gap: 8px;
-      margin-bottom: 14px;
+      margin-bottom: 18px;
       border-bottom: 1px solid var(--border);
-      padding-bottom: 10px;
+      padding-bottom: 12px;
       flex-wrap: wrap;
     }
     .tab-btn {
       border: 1px solid var(--border);
       background: #fff;
       color: var(--muted);
-      padding: 7px 14px;
-      border-radius: 6px;
+      padding: 8px 16px;
+      border-radius: 8px;
       cursor: pointer;
       font-weight: 600;
-      font-size: 13px;
+      font-size: 13.5px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
     }
+    .tab-btn:hover { background: var(--subtle); color: var(--text); }
     .tab-btn.active {
       background: var(--blue);
       color: #fff;
       border-color: var(--blue);
     }
+    .tab-count {
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+    .tab-btn.active .tab-count {
+      background: rgba(255, 255, 255, 0.22);
+      color: #ffffff;
+    }
+
+    /* KPI Summary Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 820px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 480px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+    }
+    .kpi-card {
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi-label { font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-value { font-size: 22px; font-weight: 700; margin-top: 4px; color: var(--text); }
+    .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+    /* Toolbar & Filter Pills */
+    .toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .filter-pills {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .filter-pill {
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--muted);
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .filter-pill.active {
+      background: var(--blue-soft);
+      border-color: var(--blue);
+      color: var(--blue);
+    }
+    .toolbar-right {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .search-input {
+      width: 230px;
+      max-width: 100%;
+      padding: 6px 10px;
+      font-size: 12.5px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
     .form-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 10px;
+      gap: 12px;
     }
     @media (max-width: 720px) {
       .form-grid { grid-template-columns: 1fr; }
     }
     label {
       display: block;
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 600;
       color: var(--muted);
       margin-bottom: 4px;
@@ -114,53 +218,113 @@
       border-radius: 6px;
       font-size: 13px;
       font-family: inherit;
+      background: #fff;
     }
     .btn {
       background: var(--blue);
       color: #fff;
-      border: none;
-      padding: 9px 16px;
-      border-radius: 6px;
+      border: 1px solid transparent;
+      padding: 8px 14px;
+      border-radius: 7px;
       font-weight: 600;
-      font-size: 13px;
+      font-size: 12.5px;
       cursor: pointer;
+      white-space: nowrap;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
-    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-sm { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
     .btn-secondary {
-      background: #f1f3f4;
+      background: #fff;
       color: var(--text);
-      border: 1px solid var(--border);
+      border-color: var(--border);
     }
+    .btn-secondary:hover:not(:disabled) { background: var(--subtle); }
+    .btn-green { background: var(--green); color: #fff; }
     .btn-danger { background: var(--red); color: #fff; }
+
+    .table-wrap { overflow-x: auto; }
     table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 12px;
-      margin-top: 10px;
+      font-size: 12.5px;
+      margin-top: 6px;
+      min-width: 720px;
     }
     th, td {
       border-bottom: 1px solid var(--border);
-      padding: 8px 6px;
+      padding: 10px 8px;
       text-align: left;
       vertical-align: top;
     }
-    th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+    th {
+      color: var(--muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: var(--subtle);
+    }
+    .actions-cell {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .details-row td {
+      background: var(--subtle);
+      padding: 12px 14px;
+    }
+    .details-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.2fr;
+      gap: 12px;
+    }
+    @media (max-width: 780px) {
+      .details-grid { grid-template-columns: 1fr; }
+    }
+    .timeline {
+      list-style: none;
+      padding: 0;
+      margin: 4px 0 0;
+      font-size: 12px;
+    }
+    .timeline li {
+      padding: 5px 0;
+      border-bottom: 1px dashed var(--border);
+    }
+    .timeline li:last-child { border-bottom: none; }
+
+    .hunt-card {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-bottom: 8px;
+      background: #fff;
+    }
+
     .diag-box {
       padding: 10px 12px;
       border-radius: 8px;
-      background: #e8f0fe;
+      background: var(--blue-soft);
       border-left: 4px solid var(--blue);
       font-size: 13px;
       margin-top: 12px;
     }
     .notice-box {
-      padding: 12px 14px;
+      padding: 10px 14px;
       border-radius: 8px;
-      background: #fef7e0;
+      background: var(--amber-soft);
       border-left: 4px solid var(--amber);
-      font-size: 13px;
-      margin-bottom: 12px;
-      color: var(--text);
+      font-size: 12.5px;
+      margin-bottom: 14px;
     }
     pre {
       background: var(--code-bg);
@@ -173,41 +337,12 @@
       word-break: break-word;
       margin: 6px 0 0 0;
     }
-    .trace-panel {
-      position: sticky;
-      top: 16px;
-      max-height: calc(100vh - 96px);
-      overflow-y: auto;
-    }
-    .trace-item {
-      border: 1px solid var(--border);
-      border-left: 4px solid var(--purple);
-      border-radius: 6px;
-      padding: 10px;
-      margin-bottom: 10px;
-      background: #faf8ff;
-    }
-    .trace-head {
-      display: flex;
-      justify-content: space-between;
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--purple);
-    }
-    .chat-box {
-      height: 330px;
-      overflow-y: auto;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 12px;
-      background: #fafafa;
-      margin-bottom: 10px;
-    }
-    .msg { margin-bottom: 10px; padding: 8px 12px; border-radius: 8px; font-size: 13px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
-    .msg-user { background: #e8f0fe; margin-left: 15%; }
-    .msg-claude { background: #ffffff; border: 1px solid var(--border); margin-right: 10%; }
     .hidden { display: none !important; }
-    .link-row a { color: var(--blue); text-decoration: none; margin-right: 12px; font-weight: 600; font-size: 12px; }
+    .link-row a, .inline-link { color: var(--blue); text-decoration: none; font-weight: 600; font-size: 11.5px; }
+    .link-row a { margin-right: 12px; }
+    .link-row a:hover, .inline-link:hover { text-decoration: underline; }
+    .muted { color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   </style>
 </head>
 <body>
@@ -217,92 +352,170 @@
         Capacity Hunter
         <span class="badge badge-green">v1.0</span>
         <span id="mode-badge" class="badge badge-blue">Read-Only</span>
-        <span id="user-badge" class="badge badge-purple">User: loading...</span>
+        <span id="user-badge" class="badge badge-neutral">User: loading...</span>
       </h1>
-      <span class="subtitle">Customer-Hosted GCP GPU Capacity Discovery, Advice APIs, MCP Server &amp; Approval Dashboard</span>
+      <span class="subtitle">Customer-Hosted GCP GPU Proposals, Approvals &amp; Live Capacity Discovery</span>
     </div>
     <div class="header-actions">
-      <button class="btn btn-secondary" onclick="discoverTools()">Test MCP Handshake (tools/list)</button>
       <form id="logout-form" method="post" action="/logout" class="hidden" style="margin:0;">
         <button type="submit" class="btn btn-secondary">Sign Out</button>
       </form>
     </div>
   </header>
 
-  <div class="layout">
-    <!-- LEFT COLUMN: Form, Chat, Firestore History -->
-    <div>
-      <div class="card">
-        <div class="tabs">
-          <button class="tab-btn active" onclick="switchTab('form', this)">1. GPU Capacity Hunt</button>
-          <button class="tab-btn" onclick="switchTab('chat', this)">2. Vertex AI Chat (Opt-In)</button>
-          <button class="tab-btn" onclick="switchTab('history', this)">3. My Proposals &amp; Approvals</button>
+  <main class="container">
+    <div class="card">
+      <div class="tabs" role="tablist">
+        <button id="tab-btn-approvals" class="tab-btn active" role="tab" aria-selected="true" onclick="switchTab('approvals', this)">
+          1. My Proposals &amp; Approvals
+          <span id="tab-pending-pill" class="tab-count hidden">0</span>
+        </button>
+        <button id="tab-btn-hunt" class="tab-btn" role="tab" aria-selected="false" onclick="switchTab('hunt', this)">
+          2. GPU Capacity Hunt
+        </button>
+      </div>
+
+      <!-- ===================================================================
+           TAB 1 (DEFAULT): MY PROPOSALS & APPROVALS (FIRESTORE)
+           =================================================================== -->
+      <section id="tab-approvals" role="tabpanel" aria-labelledby="tab-btn-approvals">
+        <div id="readonly-notice" class="notice-box hidden">
+          <strong>Strict Read-Only Mode is active</strong> — proposals are saved in Firestore at <code>$0</code> spend, and live VM/Reservation creation is locked. Redeploy with <code>./deploy.sh --live-provisioning</code> to enable live Accept &amp; Provision.
         </div>
 
-        <!-- TAB 1: FORM -->
-        <div id="tab-form">
-          <div class="form-grid">
-            <div>
-              <label>GCP Project ID (optional — defaults to deployed project)</label>
-              <input id="f-project" placeholder="auto-detected project" />
-            </div>
-            <div>
-              <label>GPU Type</label>
-              <select id="f-gpu">
-                <option value="nvidia-b200">NVIDIA B200 (180GB — A4)</option>
-                <option value="nvidia-h200-141gb">NVIDIA H200 (141GB — A3 Ultra)</option>
-                <option value="nvidia-h100-mega-80gb">NVIDIA H100 Mega (80GB — A3 Mega)</option>
-                <option value="nvidia-h100-80gb" selected>NVIDIA H100 (80GB — A3 High)</option>
-                <option value="nvidia-a100-80gb">NVIDIA A100 (80GB — A2 Ultra)</option>
-                <option value="nvidia-tesla-a100">NVIDIA A100 (40GB — A2 High)</option>
-                <option value="nvidia-l4">NVIDIA L4 (24GB — G2)</option>
-                <option value="nvidia-tesla-t4">NVIDIA T4 (16GB — N1)</option>
-              </select>
-            </div>
-            <div>
-              <label>GPU Count</label>
-              <input id="f-count" type="number" min="1" value="8" />
-            </div>
-            <div>
-              <label>Consumption Model</label>
-              <select id="f-model">
-                <option value="ANY">ANY (Best Available)</option>
-                <option value="ON_DEMAND">ON_DEMAND</option>
-                <option value="SPOT">SPOT</option>
-                <option value="DWS_FLEX_START">DWS_FLEX_START</option>
-                <option value="RESERVATION">RESERVATION</option>
-              </select>
-            </div>
-            <div>
-              <label>Geo / Residency Filter</label>
-              <select id="f-geo">
-                <option value="GLOBAL">GLOBAL</option>
-                <option value="EU">EU Only (GDPR)</option>
-                <option value="US">US Only</option>
-                <option value="APAC">APAC Only</option>
-              </select>
-            </div>
-            <div>
-              <label>Training GCS Bucket Region (Opt.)</label>
-              <input id="f-bucket" placeholder="e.g. europe-west4" />
-            </div>
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Awaiting Approval</div>
+            <div class="kpi-value" id="kpi-awaiting">0</div>
+            <div class="kpi-sub" id="kpi-awaiting-sub">$0.00/hr proposed</div>
           </div>
-          <div style="margin-top: 10px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <div style="display:flex; gap:14px; flex-wrap:wrap;">
-              <label style="display:flex; align-items:center; gap:6px; margin:0; font-size:12px;">
-                <input id="f-fallback" type="checkbox" checked style="width:auto;" />
-                Include equivalent GPU fallbacks
-              </label>
-              <label style="display:flex; align-items:center; gap:6px; margin:0; font-size:12px;">
-                <input id="f-advice" type="checkbox" checked style="width:auto;" />
-                Query live Spot Capacity Advisor
-              </label>
-            </div>
-            <button id="btn-hunt" class="btn" onclick="runHunt()">Run MCP Capacity Hunt</button>
+          <div class="kpi-card">
+            <div class="kpi-label">Active GCP Resources</div>
+            <div class="kpi-value" id="kpi-live">0</div>
+            <div class="kpi-sub" id="kpi-live-sub">0 GPUs running</div>
           </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Est. Live Spend Rate</div>
+            <div class="kpi-value" id="kpi-burn">$0.00/hr</div>
+            <div class="kpi-sub" id="kpi-burn-sub">~$0.00/day if kept running</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Saved Capacity Hunts</div>
+            <div class="kpi-value" id="kpi-hunts">0</div>
+            <div class="kpi-sub" id="kpi-updated-sub">Firestore: gpu-hunter</div>
+          </div>
+        </div>
 
-          <div id="hunt-output" class="hidden">
-            <div id="hunt-diagnosis" class="diag-box"></div>
+        <div class="toolbar">
+          <div class="filter-pills" id="status-filters">
+            <button type="button" class="filter-pill active" data-status="ALL">All</button>
+            <button type="button" class="filter-pill" data-status="AWAITING_APPROVAL">Awaiting Approval</button>
+            <button type="button" class="filter-pill" data-status="LIVE">Active Live</button>
+            <button type="button" class="filter-pill" data-status="FAILED">Failed</button>
+            <button type="button" class="filter-pill" data-status="DECLINED">Declined</button>
+          </div>
+          <div class="toolbar-right">
+            <input id="req-search" class="search-input" type="search" placeholder="Filter by resource, GPU, zone..." />
+            <button type="button" class="btn btn-secondary" id="btn-refresh-history" onclick="loadHistory()">Refresh</button>
+            <button type="button" class="btn btn-secondary" id="btn-cleanup-finished" onclick="cleanupFinished()">Clear Declined &amp; Failed</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Resource / Kind</th>
+                <th>GPU &amp; Machine Shape</th>
+                <th>Owner &amp; Updated</th>
+                <th>Est. Cost</th>
+                <th>Status &amp; Notes</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="req-rows">
+              <tr><td colspan="6" class="muted">Loading proposals from Firestore...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div style="margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--border);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+            <h3 style="margin:0; font-size:14.5px;">Recent Capacity Hunt Snapshots <span class="muted" style="font-weight:400; font-size:12px;">(Firestore: <code>gpu_hunts</code>)</span></h3>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="switchTab('hunt', document.getElementById('tab-btn-hunt'))">+ New GPU Hunt</button>
+          </div>
+          <div id="hunts-list" style="font-size:12.5px;" class="muted">Loading saved hunts...</div>
+        </div>
+      </section>
+
+      <!-- ===================================================================
+           TAB 2: GPU CAPACITY HUNT
+           =================================================================== -->
+      <section id="tab-hunt" class="hidden" role="tabpanel" aria-labelledby="tab-btn-hunt">
+        <div class="form-grid">
+          <div>
+            <label for="f-project">GCP Project ID (optional — defaults to deployed project)</label>
+            <input id="f-project" placeholder="auto-detected project" />
+          </div>
+          <div>
+            <label for="f-gpu">GPU Type</label>
+            <select id="f-gpu">
+              <option value="nvidia-b200">NVIDIA B200 (180GB — A4)</option>
+              <option value="nvidia-h200-141gb">NVIDIA H200 (141GB — A3 Ultra)</option>
+              <option value="nvidia-h100-mega-80gb">NVIDIA H100 Mega (80GB — A3 Mega)</option>
+              <option value="nvidia-h100-80gb" selected>NVIDIA H100 (80GB — A3 High)</option>
+              <option value="nvidia-a100-80gb">NVIDIA A100 (80GB — A2 Ultra)</option>
+              <option value="nvidia-tesla-a100">NVIDIA A100 (40GB — A2 High)</option>
+              <option value="nvidia-l4">NVIDIA L4 (24GB — G2)</option>
+              <option value="nvidia-tesla-t4">NVIDIA T4 (16GB — N1)</option>
+            </select>
+          </div>
+          <div>
+            <label for="f-count">GPU Count</label>
+            <input id="f-count" type="number" min="1" value="8" />
+          </div>
+          <div>
+            <label for="f-model">Consumption Model</label>
+            <select id="f-model">
+              <option value="ANY">ANY (Best Available)</option>
+              <option value="ON_DEMAND">ON_DEMAND</option>
+              <option value="SPOT">SPOT</option>
+              <option value="DWS_FLEX_START">DWS_FLEX_START</option>
+              <option value="RESERVATION">RESERVATION</option>
+            </select>
+          </div>
+          <div>
+            <label for="f-geo">Geo / Residency Filter</label>
+            <select id="f-geo">
+              <option value="GLOBAL">GLOBAL</option>
+              <option value="EU">EU Only (GDPR)</option>
+              <option value="US">US Only</option>
+              <option value="APAC">APAC Only</option>
+            </select>
+          </div>
+          <div>
+            <label for="f-bucket">Training GCS Bucket Region (Opt.)</label>
+            <input id="f-bucket" placeholder="e.g. europe-west4" />
+          </div>
+        </div>
+
+        <div style="margin-top: 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+          <div style="display:flex; gap:16px; flex-wrap:wrap;">
+            <label style="display:flex; align-items:center; gap:6px; margin:0; font-size:12.5px;">
+              <input id="f-fallback" type="checkbox" checked style="width:auto;" />
+              Include equivalent GPU fallbacks
+            </label>
+            <label style="display:flex; align-items:center; gap:6px; margin:0; font-size:12.5px;">
+              <input id="f-advice" type="checkbox" checked style="width:auto;" />
+              Query live Spot Capacity Advisor
+            </label>
+          </div>
+          <button id="btn-hunt" class="btn" onclick="runHunt()">Run Capacity Hunt</button>
+        </div>
+
+        <div id="hunt-output" class="hidden">
+          <div id="hunt-diagnosis" class="diag-box"></div>
+          <div class="table-wrap">
             <table>
               <thead>
                 <tr>
@@ -318,94 +531,56 @@
               </thead>
               <tbody id="hunt-rows"></tbody>
             </table>
-            <div id="action-drawer" class="card hidden" style="margin-top:12px; background:#f8fafd;">
-              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-                <strong id="drawer-title">Selected Option</strong>
-                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-                  <button id="btn-calendar" class="btn btn-secondary hidden" onclick="runCalendarCheck()">Check Calendar Mode (Future)</button>
-                  <select id="drawer-kind" style="width:auto; padding:6px 8px; font-size:12px;">
-                    <option value="VM_INSTANCE">VM Instance (Spot / DWS / OD)</option>
-                    <option value="RESERVATION">Reservation (On-Demand Only)</option>
-                  </select>
-                  <button class="btn" style="background:var(--green);" onclick="proposeSelectedOption()">Propose Provisioning ($0 — Requires Approval)</button>
-                </div>
+          </div>
+
+          <div id="action-drawer" class="card hidden" style="margin-top:14px; background:var(--subtle);">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <strong id="drawer-title">Selected Option</strong>
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <button id="btn-calendar" class="btn btn-secondary hidden" onclick="runCalendarCheck()">Check Calendar Mode (Future)</button>
+                <select id="drawer-kind" style="width:auto; padding:6px 8px; font-size:12px;">
+                  <option value="VM_INSTANCE">VM Instance (Spot / DWS / OD)</option>
+                  <option value="RESERVATION">Reservation (On-Demand Only)</option>
+                </select>
+                <button class="btn btn-green" onclick="proposeSelectedOption()">Propose Provisioning ($0 — Requires Approval)</button>
               </div>
-              <div id="calendar-box" class="hidden" style="margin-top:10px;">
-                <label>GCP Calendar Mode Future Availability</label>
-                <pre id="calendar-output"></pre>
-              </div>
-              <div id="proposal-box" class="hidden" style="margin-top:10px;">
-                <label>Proposal Created (Go to Tab 3 to Accept or Decline)</label>
-                <pre id="proposal-output"></pre>
-              </div>
-              <div class="link-row" id="drawer-links" style="margin-top:8px;"></div>
-              <label style="margin-top:8px;">Ready-to-Run gcloud CLI</label>
-              <pre id="drawer-cli"></pre>
-              <label style="margin-top:8px;">Capacity Escalation JSON (Account Team)</label>
-              <pre id="drawer-gtm"></pre>
             </div>
-          </div>
-        </div>
 
-        <!-- TAB 2: VERTEX AI CHAT -->
-        <div id="tab-chat" class="hidden">
-          <div id="vertex-disabled-banner" class="notice-box hidden">
-            <strong>In-App Vertex AI Chat is disabled by default</strong> so <code>aiplatform.googleapis.com</code> and
-            <code>roles/aiplatform.user</code> are not required unless you opt in. Connect <strong>Claude</strong> or
-            <strong>Gemini CLI</strong> directly to your MCP URL, or redeploy with <code>./deploy.sh --with-vertex-chat</code>.
-          </div>
-          <div style="margin-bottom:8px; display:flex; gap:8px; align-items:center;">
-            <label style="margin:0; white-space:nowrap;">Project ID:</label>
-            <input id="c-project" placeholder="auto-detected project" style="max-width:220px;" />
-            <span style="font-size:11px; color:var(--muted);">Uses Claude on Vertex AI + live MCP tool calls</span>
-          </div>
-          <div id="chat-box" class="chat-box">
-            <div class="msg msg-claude">Ask me anything about GPU availability, Spot Capacity Advisor scores, Calendar Mode windows, or quotas in your GCP project. Example: "Where can I run 8x H100 or L4 GPUs in Europe right now?"</div>
-          </div>
-          <div style="display:flex; gap:8px;">
-            <input id="chat-input" placeholder="Ask Capacity Hunter via MCP..." onkeydown="if(event.key==='Enter') sendChat()" />
-            <button id="btn-chat" class="btn" onclick="sendChat()">Send</button>
-          </div>
-        </div>
+            <div id="calendar-box" class="hidden" style="margin-top:10px;">
+              <label>GCP Calendar Mode Future Availability</label>
+              <pre id="calendar-output"></pre>
+            </div>
 
-        <!-- TAB 3: FIRESTORE HISTORY -->
-        <div id="tab-history" class="hidden">
-          <div style="display:flex; gap:8px; margin-bottom:10px;">
-            <button class="btn btn-secondary" onclick="loadHistory()">Refresh Firestore Data</button>
+            <div id="proposal-box" class="hidden" style="margin-top:10px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                <label style="margin:0;">Proposal Saved in Firestore (Requires Explicit Approval)</label>
+                <button type="button" class="btn btn-sm" onclick="switchTab('approvals', document.getElementById('tab-btn-approvals'))">
+                  Go to 1. Proposals &amp; Approvals →
+                </button>
+              </div>
+              <pre id="proposal-output"></pre>
+            </div>
+
+            <div class="link-row" id="drawer-links" style="margin-top:10px;"></div>
+            <label style="margin-top:10px;">Ready-to-Run gcloud CLI</label>
+            <pre id="drawer-cli"></pre>
+            <label style="margin-top:10px;">Capacity Escalation JSON (Account Team)</label>
+            <pre id="drawer-gtm"></pre>
           </div>
-          <h4 style="margin:6px 0;">My Provisioning Proposals &amp; Active Resources (Firestore: <code>reservation_requests</code>)</h4>
-          <table>
-            <thead>
-              <tr><th>Resource / Kind</th><th>Owner</th><th>GPU &amp; Shape</th><th>Est. $/hr</th><th>Status</th><th>Actions</th></tr>
-            </thead>
-            <tbody id="req-rows"></tbody>
-          </table>
-          <h4 style="margin:14px 0 6px;">Recent Hunt Snapshots (Firestore: <code>gpu_hunts</code>)</h4>
-          <div id="hunts-list" style="font-size:12px;"></div>
         </div>
-      </div>
+      </section>
     </div>
-
-    <!-- RIGHT COLUMN: LIVE MCP PROTOCOL INSPECTOR -->
-    <div class="card trace-panel">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-        <h3 style="margin:0; font-size:15px; color:var(--purple);">Live MCP Protocol Exchange</h3>
-        <button class="btn btn-secondary" style="padding:4px 8px; font-size:11px;" onclick="clearTrace()">Clear</button>
-      </div>
-      <p style="font-size:12px; color:var(--muted); margin-top:0;">
-        Every action on the left executes real MCP JSON-RPC calls over Streamable HTTP (<code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>) and logs the exact wire payloads here.
-      </p>
-      <div id="trace-container">
-        <div style="font-size:12px; color:var(--muted);">No MCP calls yet. Click "Test MCP Handshake" or run a hunt!</div>
-      </div>
-    </div>
-  </div>
+  </main>
 
 <script>
 let lastHuntData = null;
 let selectedOption = null;
-let chatHistory = [];
-let vertexChatEnabled = false;
+let liveProvisioningEnabled = false;
+let allRequests = [];
+let allHunts = [];
+let activeStatusFilter = "ALL";
+let searchQuery = "";
+const expandedIds = new Set();
 
 function escapeHtml(val) {
   return String(val ?? "")
@@ -421,52 +596,334 @@ function safeHttpsUrl(url) {
   return s.startsWith("https://") ? s : "#";
 }
 
-function switchTab(name, btn) {
-  ["form", "chat", "history"].forEach(t => document.getElementById("tab-" + t).classList.add("hidden"));
-  document.getElementById("tab-" + name).classList.remove("hidden");
-  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-  btn.classList.add("active");
-  if (name === "history") loadHistory();
+function formatTimestamp(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const diffSec = Math.round((Date.now() - d.getTime()) / 1000);
+  let rel = "";
+  if (diffSec >= 0 && diffSec < 60) rel = "just now";
+  else if (diffSec < 3600) rel = `${Math.floor(diffSec / 60)}m ago`;
+  else if (diffSec < 86400) rel = `${Math.floor(diffSec / 3600)}h ago`;
+  else rel = `${Math.floor(diffSec / 86400)}d ago`;
+  return `${d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} (${rel})`;
 }
 
-function appendTrace(traceList) {
-  if (!traceList || !traceList.length) return;
-  const container = document.getElementById("trace-container");
-  if (container.innerText.includes("No MCP calls yet")) container.innerHTML = "";
-  traceList.slice().reverse().forEach(item => {
-    const div = document.createElement("div");
-    div.className = "trace-item";
-    const title = item.tool ? `${item.method} -> ${item.tool}` : item.method;
-    div.innerHTML = `
-      <div class="trace-head">
-        <span>${escapeHtml(title)}</span>
-        <span>${escapeHtml(item.timestamp)} (${escapeHtml(item.latency_ms)} ms)</span>
-      </div>
-      <div style="font-size:11px; color:#5f6368; margin-top:3px;">Endpoint: ${escapeHtml(item.target)}</div>
-      <label style="margin-top:6px;">Request</label>
-      <pre>${escapeHtml(JSON.stringify(item.request, null, 2))}</pre>
-      <label style="margin-top:6px;">Response</label>
-      <pre>${escapeHtml(JSON.stringify(item.response, null, 2).slice(0, 1800))}</pre>
-    `;
-    container.prepend(div);
+function gcpConsoleResourceUrl(r) {
+  const proj = encodeURIComponent(r.project_id || "");
+  const zone = encodeURIComponent(r.zone || "");
+  const name = encodeURIComponent(r.gcp_resource_name || "");
+  if (!proj || !zone || !name) return "";
+  if (r.resource_kind === "RESERVATION") {
+    return `https://console.cloud.google.com/compute/reservations/details/${zone}/${name}?project=${proj}`;
+  }
+  return `https://console.cloud.google.com/compute/instancesDetail/zones/${zone}/instances/${name}?project=${proj}`;
+}
+
+function switchTab(name, btn) {
+  ["approvals", "hunt"].forEach(t => document.getElementById("tab-" + t).classList.add("hidden"));
+  document.getElementById("tab-" + name).classList.remove("hidden");
+  document.querySelectorAll(".tab-btn").forEach(b => {
+    b.classList.remove("active");
+    b.setAttribute("aria-selected", "false");
+  });
+  btn.classList.add("active");
+  btn.setAttribute("aria-selected", "true");
+  if (name === "approvals") loadHistory();
+}
+
+function updateSummaryKpis(summary, huntsCount) {
+  const s = summary || {};
+  const awaiting = Number(s.awaiting_approval || 0);
+  const live = Number(s.active_live || 0);
+  const gpus = Number(s.live_gpus || 0);
+  const burn = Number(s.live_hourly_usd || 0);
+  const pendingBurn = Number(s.pending_hourly_usd || 0);
+
+  document.getElementById("kpi-awaiting").textContent = String(awaiting);
+  document.getElementById("kpi-awaiting-sub").textContent = `$${pendingBurn.toFixed(2)}/hr proposed`;
+  document.getElementById("kpi-live").textContent = String(live);
+  document.getElementById("kpi-live-sub").textContent = `${gpus} GPU${gpus === 1 ? "" : "s"} active`;
+  document.getElementById("kpi-burn").textContent = `$${burn.toFixed(2)}/hr`;
+  document.getElementById("kpi-burn-sub").textContent = `~$${(burn * 24).toFixed(2)}/day if kept running`;
+  document.getElementById("kpi-hunts").textContent = String(huntsCount);
+
+  const pill = document.getElementById("tab-pending-pill");
+  if (awaiting > 0) {
+    pill.textContent = String(awaiting);
+    pill.classList.remove("hidden");
+  } else {
+    pill.classList.add("hidden");
+  }
+}
+
+function getFilteredRequests() {
+  return allRequests.filter(r => {
+    const st = String(r.status || "").toUpperCase();
+    if (activeStatusFilter === "LIVE") {
+      if (st !== "PROVISIONED" && st !== "PROVISIONING") return false;
+    } else if (activeStatusFilter !== "ALL" && st !== activeStatusFilter) {
+      return false;
+    }
+    if (searchQuery) {
+      const haystack = [
+        r.gcp_resource_name,
+        r.request_id,
+        r.gpu_type,
+        r.machine_type,
+        r.zone,
+        r.region,
+        r.owner_email,
+        r.status,
+      ].join(" ").toLowerCase();
+      if (!haystack.includes(searchQuery)) return false;
+    }
+    return true;
   });
 }
 
-function clearTrace() {
-  document.getElementById("trace-container").innerHTML = '<div style="font-size:12px; color:var(--muted);">Cleared.</div>';
+function renderRequestsTable() {
+  const tbody = document.getElementById("req-rows");
+  tbody.innerHTML = "";
+  const rows = getFilteredRequests();
+  if (!rows.length) {
+    const msg = allRequests.length
+      ? "No proposals match your current filter."
+      : "No proposals yet. Use Tab 2 (GPU Capacity Hunt) or Claude / Gemini MCP to propose capacity.";
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">${escapeHtml(msg)}</td></tr>`;
+    return;
+  }
+
+  rows.forEach(r => {
+    const tr = document.createElement("tr");
+    const st = String(r.status || "AWAITING_APPROVAL").toUpperCase();
+    const badgeCls = st === "PROVISIONED" ? "badge-green"
+      : (st === "FAILED" ? "badge-red"
+      : (st === "AWAITING_APPROVAL" || st === "PROVISIONING" ? "badge-amber"
+      : (st === "DECLINED" ? "badge-neutral" : "badge-blue")));
+    const isLive = st === "PROVISIONED" || st === "PROVISIONING";
+    const summary = `${r.resource_kind || "VM_INSTANCE"}: ${r.vm_count || 1}x ${r.machine_type || r.gpu_type} (${r.gpu_count}x ${r.gpu_type}) in ${r.zone || r.region} (~$${r.est_hourly_usd ?? "?"}/hr)`;
+    const errHtml = r.error ? `<br><span style="color:var(--red);font-size:11px;">${escapeHtml(String(r.error).slice(0, 140))}</span>` : "";
+    const reasonHtml = r.decline_reason ? `<br><span class="muted" style="font-size:11px;">Reason: ${escapeHtml(String(r.decline_reason).slice(0, 120))}</span>` : "";
+    const noteHtml = r.operation_note ? `<br><span class="muted" style="font-size:11px;">${escapeHtml(String(r.operation_note).slice(0, 140))}</span>` : "";
+    const hourly = Number(r.est_hourly_usd || 0);
+    const consoleUrl = st === "PROVISIONED" ? safeHttpsUrl(gcpConsoleResourceUrl(r)) : "";
+    const consoleLinkHtml = consoleUrl && consoleUrl !== "#"
+      ? `<br><a class="inline-link" href="${escapeHtml(consoleUrl)}" target="_blank" rel="noopener noreferrer">Open in GCP Console ↗</a>`
+      : "";
+
+    tr.innerHTML = `
+      <td>
+        <strong>${escapeHtml(r.gcp_resource_name || String(r.request_id || "").slice(0, 8))}</strong>
+        <br><span class="muted" style="font-size:11px;">${escapeHtml(r.resource_kind || "REQUEST")} · ${escapeHtml(r.provisioning_model || "-")}</span>
+        ${consoleLinkHtml}
+      </td>
+      <td>
+        <strong>${escapeHtml(r.gpu_count)}x ${escapeHtml(r.gpu_type)}</strong>
+        <br><span class="muted" style="font-size:11px;">${escapeHtml(r.vm_count || 1)}x ${escapeHtml(r.machine_type || "")} · ${escapeHtml(r.zone || r.region)}</span>
+      </td>
+      <td>
+        <span style="font-size:12px;">${escapeHtml(r.owner_email || "-")}</span>
+        <br><span class="muted" style="font-size:11px;">${escapeHtml(formatTimestamp(r.updated_at || r.created_at))}</span>
+      </td>
+      <td>
+        <strong>$${escapeHtml(hourly.toFixed(2))}/hr</strong>
+        <br><span class="muted" style="font-size:11px;">~$${escapeHtml((hourly * 24).toFixed(2))}/day</span>
+      </td>
+      <td><span class="badge ${badgeCls}">${escapeHtml(st)}</span>${errHtml}${reasonHtml}${noteHtml}</td>
+      <td><div class="actions-cell"></div></td>
+    `;
+
+    const actionsDiv = tr.querySelector(".actions-cell");
+    if (st === "AWAITING_APPROVAL") {
+      const btnApprove = document.createElement("button");
+      btnApprove.type = "button";
+      btnApprove.className = "btn btn-sm btn-green";
+      btnApprove.textContent = "Accept";
+      if (!liveProvisioningEnabled) {
+        btnApprove.disabled = true;
+        btnApprove.title = "Strict Read-Only Mode active — redeploy with --live-provisioning to enable live creation.";
+      }
+      btnApprove.addEventListener("click", () => approveReq(r.request_id, summary));
+      actionsDiv.appendChild(btnApprove);
+
+      const btnDecline = document.createElement("button");
+      btnDecline.type = "button";
+      btnDecline.className = "btn btn-sm btn-secondary";
+      btnDecline.textContent = "Decline";
+      btnDecline.addEventListener("click", () => declineReq(r.request_id));
+      actionsDiv.appendChild(btnDecline);
+    }
+
+    if (st === "PROVISIONING") {
+      const btnSync = document.createElement("button");
+      btnSync.type = "button";
+      btnSync.className = "btn btn-sm btn-secondary";
+      btnSync.textContent = "Sync GCP";
+      btnSync.addEventListener("click", () => syncReq(r.request_id));
+      actionsDiv.appendChild(btnSync);
+    }
+
+    const btnDetails = document.createElement("button");
+    btnDetails.type = "button";
+    btnDetails.className = "btn btn-sm btn-secondary";
+    btnDetails.textContent = expandedIds.has(r.request_id) ? "Hide" : "Details";
+    btnDetails.addEventListener("click", () => {
+      if (expandedIds.has(r.request_id)) expandedIds.delete(r.request_id);
+      else expandedIds.add(r.request_id);
+      renderRequestsTable();
+    });
+    actionsDiv.appendChild(btnDetails);
+
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "btn btn-sm btn-danger";
+    btnDel.textContent = isLive ? "Teardown GCP & Delete" : "Delete";
+    btnDel.addEventListener("click", () => deleteReq(r.request_id, isLive));
+    actionsDiv.appendChild(btnDel);
+
+    tbody.appendChild(tr);
+
+    if (expandedIds.has(r.request_id)) {
+      const detailTr = document.createElement("tr");
+      detailTr.className = "details-row";
+      const hist = Array.isArray(r.status_history) ? r.status_history : [];
+      const histHtml = hist.length
+        ? `<ul class="timeline">${hist.map(h => `<li><strong>${escapeHtml(h.status)}</strong> · <span class="muted">${escapeHtml(formatTimestamp(h.timestamp))}</span>${h.actor ? ` · ${escapeHtml(h.actor)}` : ""}${h.note ? `<br><span class="muted">${escapeHtml(h.note)}</span>` : ""}</li>`).join("")}</ul>`
+        : `<div class="muted" style="font-size:12px;">No history recorded.</div>`;
+
+      detailTr.innerHTML = `
+        <td colspan="6">
+          <div class="details-grid">
+            <div>
+              <strong>Audit Trail &amp; Metadata</strong>
+              <div class="muted" style="font-size:11.5px; margin-top:4px;">
+                Request ID: <span class="mono">${escapeHtml(r.request_id)}</span><br>
+                Project: <span class="mono">${escapeHtml(r.project_id)}</span>
+                ${r.operation_name ? `<br>GCP Operation: <span class="mono">${escapeHtml(r.operation_name)}</span>` : ""}
+                ${r.approval_source ? `<br>Approval Source: <span class="mono">${escapeHtml(r.approval_source)}</span>` : ""}
+              </div>
+              <div style="margin-top:8px;"><strong>Status History</strong>${histHtml}</div>
+            </div>
+            <div>
+              <strong>Locked Compute Engine Payload</strong>
+              <pre>${escapeHtml(JSON.stringify(r.gcp_payload || {}, null, 2))}</pre>
+            </div>
+          </div>
+        </td>
+      `;
+      tbody.appendChild(detailTr);
+    }
+  });
 }
 
-async function discoverTools() {
-  const res = await fetch("/api/mcp/tools");
+function renderHuntsList() {
+  const hl = document.getElementById("hunts-list");
+  hl.innerHTML = "";
+  if (!allHunts.length) {
+    hl.textContent = "No capacity hunts saved yet.";
+    return;
+  }
+  allHunts.forEach(h => {
+    const card = document.createElement("div");
+    card.className = "hunt-card";
+    const req = h.requested || {};
+    const top0 = (h.top_options || [])[0];
+    const topText = top0 ? `Top match: ${top0.zone} (score ${top0.score}, $${top0.est_hourly_usd}/hr)` : "No immediate stock";
+
+    const info = document.createElement("div");
+    info.style.flex = "1 1 320px";
+    info.innerHTML = `
+      <div><strong>${escapeHtml(req.gpu_count)}x ${escapeHtml(req.gpu_type)}</strong> · ${escapeHtml(req.consumption_model || "ANY")} · ${escapeHtml(req.geo_constraint || "GLOBAL")} <span class="muted">(${escapeHtml(formatTimestamp(h.created_at))})</span></div>
+      <div class="muted" style="font-size:12px; margin-top:3px;">${escapeHtml(h.diagnosis || topText)}</div>
+    `;
+
+    const btns = document.createElement("div");
+    btns.style.display = "flex";
+    btns.style.gap = "6px";
+
+    const rerunBtn = document.createElement("button");
+    rerunBtn.type = "button";
+    rerunBtn.className = "btn btn-sm btn-secondary";
+    rerunBtn.textContent = "Re-run in Tab 2";
+    rerunBtn.addEventListener("click", () => {
+      if (h.project_id) document.getElementById("f-project").value = h.project_id;
+      if (req.gpu_type) document.getElementById("f-gpu").value = req.gpu_type;
+      if (req.gpu_count) document.getElementById("f-count").value = req.gpu_count;
+      if (req.consumption_model) document.getElementById("f-model").value = req.consumption_model;
+      if (req.geo_constraint) document.getElementById("f-geo").value = req.geo_constraint;
+      switchTab("hunt", document.getElementById("tab-btn-hunt"));
+      runHunt();
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-sm btn-secondary";
+    delBtn.textContent = "Delete";
+    delBtn.addEventListener("click", () => deleteHunt(h.hunt_id));
+
+    btns.appendChild(rerunBtn);
+    btns.appendChild(delBtn);
+    card.appendChild(info);
+    card.appendChild(btns);
+    hl.appendChild(card);
+  });
+}
+
+async function loadHistory() {
+  const tbody = document.getElementById("req-rows");
+  const hl = document.getElementById("hunts-list");
+  try {
+    const [reqRes, huntRes] = await Promise.all([fetch("/api/requests"), fetch("/api/hunts")]);
+    const reqData = await reqRes.json().catch(() => ({}));
+    const huntData = await huntRes.json().catch(() => ({}));
+
+    if (!reqRes.ok) {
+      allRequests = [];
+      updateSummaryKpis({}, allHunts.length);
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">Could not load Firestore proposals: ${escapeHtml(reqData.detail || `HTTP ${reqRes.status}`)}</td></tr>`;
+    } else {
+      allRequests = reqData.requests || [];
+      renderRequestsTable();
+    }
+
+    if (!huntRes.ok) {
+      allHunts = [];
+      hl.textContent = `Could not load saved hunts: ${huntData.detail || `HTTP ${huntRes.status}`}`;
+    } else {
+      allHunts = (huntData.result && huntData.result.hunts) || [];
+      renderHuntsList();
+    }
+
+    updateSummaryKpis(reqRes.ok ? reqData.summary : null, allHunts.length);
+    document.getElementById("kpi-updated-sub").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`;
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">Could not reach backend API: ${escapeHtml(err.message || err)}</td></tr>`;
+    hl.textContent = "Backend API unreachable.";
+  }
+}
+
+async function cleanupFinished() {
+  const nonLiveCount = allRequests.filter(r => r.status === "DECLINED" || r.status === "FAILED").length;
+  if (!nonLiveCount) return alert("No DECLINED or FAILED requests to clear.");
+  if (!confirm(`Delete ${nonLiveCount} non-live (DECLINED / FAILED) record(s) from Firestore?`)) return;
+  const res = await fetch("/api/requests/cleanup", { method: "POST" });
   const data = await res.json();
-  if (!res.ok) return alert(data.detail || "MCP handshake failed");
-  appendTrace(data.mcp_trace);
+  if (!res.ok) return alert(data.detail || "Cleanup failed");
+  loadHistory();
+}
+
+async function deleteHunt(huntId) {
+  const res = await fetch(`/api/hunts/${encodeURIComponent(huntId)}`, { method: "DELETE" });
+  const data = await res.json();
+  if (!res.ok) return alert(data.detail || "Failed to delete hunt snapshot");
+  loadHistory();
 }
 
 async function runHunt() {
   const btn = document.getElementById("btn-hunt");
   btn.disabled = true;
-  btn.innerText = "Hunting via MCP...";
+  btn.innerText = "Hunting Live GCP Capacity...";
   try {
     const payload = {
       project_id: document.getElementById("f-project").value.trim(),
@@ -485,11 +942,10 @@ async function runHunt() {
     });
     const data = await res.json();
     if (!res.ok) return alert(data.detail || "Hunt failed");
-    appendTrace(data.mcp_trace);
     renderHuntResult(data.result);
   } finally {
     btn.disabled = false;
-    btn.innerText = "Run MCP Capacity Hunt";
+    btn.innerText = "Run Capacity Hunt";
   }
 }
 
@@ -502,25 +958,25 @@ function renderHuntResult(res) {
   (res.top_options || []).forEach((opt, idx) => {
     const tr = document.createElement("tr");
     const badgeCls = String(opt.approval_type || "").startsWith("Self-Service") ? "badge-green" : "badge-amber";
-    let spotCell = '<span style="color:var(--muted);">—</span>';
+    let spotCell = '<span class="muted">—</span>';
     if (opt.spot_obtainability !== null && opt.spot_obtainability !== undefined) {
       const pct = Math.round(Number(opt.spot_obtainability) * 100);
       const spCls = pct >= 70 ? "badge-green" : (pct >= 40 ? "badge-amber" : "badge-red");
-      const up = opt.spot_estimated_uptime ? `<br><span style="font-size:10px;color:var(--muted);">est. ${escapeHtml(opt.spot_estimated_uptime)}</span>` : "";
+      const up = opt.spot_estimated_uptime ? `<br><span class="muted" style="font-size:10px;">est. ${escapeHtml(opt.spot_estimated_uptime)}</span>` : "";
       spotCell = `<span class="badge ${spCls}">${escapeHtml(pct)}%</span>${up}`;
     }
     const shapeInfo = `${escapeHtml(opt.vm_count || 1)}x ${escapeHtml(opt.machine_type)} (${escapeHtml(opt.total_gpus || "")} GPU)`;
-    const sizingNote = opt.sizing_note ? `<br><span style="color:var(--muted);font-size:10px;">${escapeHtml(opt.sizing_note)}</span>` : "";
+    const sizingNote = opt.sizing_note ? `<br><span class="muted" style="font-size:10px;">${escapeHtml(opt.sizing_note)}</span>` : "";
     const egressHtml = opt.egress_warning ? `<br><span style="color:var(--amber);font-size:10px;">⚠ ${escapeHtml(opt.egress_warning)}</span>` : "";
     tr.innerHTML = `
       <td><strong>${escapeHtml(opt.score)}</strong></td>
       <td>${escapeHtml(opt.zone)}${egressHtml}</td>
-      <td>${escapeHtml(opt.gpu_display)}${opt.is_fallback ? ' <span class="badge badge-blue">Fallback</span>' : ""}<br><span style="font-size:10px;color:var(--muted);">${shapeInfo}</span>${sizingNote}</td>
-      <td><span class="badge ${badgeCls}">${escapeHtml(opt.consumption_path)}</span><br><span style="font-size:10px;color:var(--muted);">${escapeHtml(opt.approval_type)}</span></td>
+      <td>${escapeHtml(opt.gpu_display)}${opt.is_fallback ? ' <span class="badge badge-blue">Fallback</span>' : ""}<br><span class="muted" style="font-size:10.5px;">${shapeInfo}</span>${sizingNote}</td>
+      <td><span class="badge ${badgeCls}">${escapeHtml(opt.consumption_path)}</span><br><span class="muted" style="font-size:10.5px;">${escapeHtml(opt.approval_type)}</span></td>
       <td>OD: ${escapeHtml(opt.quota_od_free)} / Spot: ${escapeHtml(opt.quota_spot_free)}</td>
       <td>${spotCell}</td>
       <td>$${escapeHtml(opt.est_hourly_usd)}</td>
-      <td><button class="btn btn-secondary inspect-btn" style="padding:4px 8px;font-size:11px;">Inspect</button></td>
+      <td><button type="button" class="btn btn-sm btn-secondary inspect-btn">Inspect</button></td>
     `;
     tr.querySelector(".inspect-btn").addEventListener("click", () => selectOption(idx));
     tbody.appendChild(tr);
@@ -536,11 +992,8 @@ function selectOption(idx) {
     `${selectedOption.gpu_display} (${selectedOption.vm_count || 1}x ${selectedOption.machine_type}) in ${selectedOption.zone} (${selectedOption.consumption_path})`;
 
   const calBtn = document.getElementById("btn-calendar");
-  if (selectedOption.supports_calendar_mode) {
-    calBtn.classList.remove("hidden");
-  } else {
-    calBtn.classList.add("hidden");
-  }
+  if (selectedOption.supports_calendar_mode) calBtn.classList.remove("hidden");
+  else calBtn.classList.add("hidden");
   document.getElementById("calendar-box").classList.add("hidden");
 
   const links = document.getElementById("drawer-links");
@@ -581,7 +1034,6 @@ async function runCalendarCheck() {
     });
     const data = await res.json();
     if (!res.ok) return alert(data.detail || "Calendar Mode check failed");
-    appendTrace(data.mcp_trace);
     document.getElementById("calendar-box").classList.remove("hidden");
     document.getElementById("calendar-output").textContent = JSON.stringify(data.result, null, 2);
   } finally {
@@ -598,6 +1050,7 @@ async function proposeSelectedOption() {
     : (selectedOption.consumption_path === "SPOT" ? "SPOT"
       : selectedOption.consumption_path === "ON_DEMAND" ? "ON_DEMAND"
       : "DWS_FLEX_START");
+
   const res = await fetch("/api/proposals", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
@@ -612,21 +1065,20 @@ async function proposeSelectedOption() {
   });
   const data = await res.json();
   if (!res.ok) return alert(data.detail || "Proposal failed");
-  appendTrace(data.mcp_trace);
   document.getElementById("proposal-box").classList.remove("hidden");
   document.getElementById("proposal-output").textContent = JSON.stringify(data.result, null, 2);
+  loadHistory();
 }
 
 async function approveReq(id, summary) {
   if (!confirm(`Confirm LIVE GCP provisioning?\n\n${summary}\n\nThis will create a real billable GCP resource.`)) return;
-  const res = await fetch(`/api/requests/${encodeURIComponent(id)}/approve`, {method: "POST"});
+  const res = await fetch(`/api/requests/${encodeURIComponent(id)}/approve`, { method: "POST" });
   const data = await res.json();
   if (!res.ok) return alert(data.detail || "Approve failed");
-  appendTrace(data.mcp_trace);
   if (data.result && data.result.approved === false) {
     alert(`GCP rejected provisioning:\n${data.result.error}`);
   } else if (data.result && data.result.pending) {
-    alert("Provisioning accepted by GCP and still in progress (PROVISIONING). Refresh Tab 3 or check GCP Console.");
+    alert("Provisioning accepted by GCP and still in progress (PROVISIONING). Click Sync GCP or Refresh shortly.");
   } else {
     alert("Provisioning completed in GCP!");
   }
@@ -634,160 +1086,69 @@ async function approveReq(id, summary) {
 }
 
 async function declineReq(id) {
-  const res = await fetch(`/api/requests/${encodeURIComponent(id)}/decline`, {method: "POST"});
+  const reason = prompt("Optional reason for declining this proposal (leave blank for none):");
+  if (reason === null) return;
+  const res = await fetch(`/api/requests/${encodeURIComponent(id)}/decline`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason }),
+  });
   const data = await res.json();
   if (!res.ok) return alert(data.detail || "Decline failed");
-  appendTrace(data.mcp_trace);
   loadHistory();
 }
 
-function appendChatMessage(cls, text, isError = false) {
-  const box = document.getElementById("chat-box");
-  const div = document.createElement("div");
-  div.className = `msg ${cls}`;
-  if (isError) {
-    div.style.borderColor = "var(--red)";
-    div.style.color = "var(--red)";
+async function syncReq(id) {
+  const res = await fetch(`/api/requests/${encodeURIComponent(id)}/sync`, { method: "POST" });
+  const data = await res.json();
+  if (!res.ok) return alert(data.detail || "Sync failed");
+  if (data.operation_note || data.error) {
+    alert(data.error || data.operation_note);
   }
-  div.textContent = text;
-  box.appendChild(div);
-  box.scrollTop = box.scrollHeight;
-}
-
-async function sendChat() {
-  if (!vertexChatEnabled) return;
-  const input = document.getElementById("chat-input");
-  const msg = input.value.trim();
-  if (!msg) return;
-  input.value = "";
-  appendChatMessage("msg-user", msg);
-
-  const btn = document.getElementById("btn-chat");
-  btn.disabled = true;
-  try {
-    const res = await fetch("/api/chat", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({
-        message: msg,
-        project_id: document.getElementById("c-project").value.trim(),
-        history: chatHistory,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      appendChatMessage("msg-claude", `Error: ${data.detail || "Chat request failed"}`, true);
-      return;
-    }
-    appendTrace(data.mcp_trace);
-    appendChatMessage("msg-claude", data.reply || "");
-    chatHistory.push({role: "user", content: msg});
-    chatHistory.push({role: "assistant", content: data.reply || ""});
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-async function loadHistory() {
-  const reqRes = await fetch("/api/requests");
-  const reqData = await reqRes.json();
-  if (reqData.mcp_trace) appendTrace(reqData.mcp_trace);
-  const tbody = document.getElementById("req-rows");
-  tbody.innerHTML = "";
-  (reqData.requests || []).forEach(r => {
-    const tr = document.createElement("tr");
-    const st = r.status || "PENDING";
-    const badgeCls = st === "PROVISIONED" ? "badge-green"
-      : (st === "FAILED" ? "badge-red"
-      : (st === "AWAITING_APPROVAL" || st === "PROVISIONING" ? "badge-amber" : "badge-blue"));
-    const isLive = st === "PROVISIONED" || st === "PROVISIONING";
-    const summary = `${r.resource_kind || "VM_INSTANCE"}: ${r.vm_count || 1}x ${r.machine_type || r.gpu_type} (${r.gpu_count}x ${r.gpu_type}) in ${r.zone || r.region} (~$${r.est_hourly_usd ?? "?"}/hr)`;
-    const errHtml = r.error ? `<br><span style="color:var(--red);font-size:10px;">${escapeHtml(String(r.error).slice(0, 120))}</span>` : "";
-    const noteHtml = r.operation_note ? `<br><span style="color:var(--muted);font-size:10px;">${escapeHtml(String(r.operation_note).slice(0, 120))}</span>` : "";
-
-    tr.innerHTML = `
-      <td><strong>${escapeHtml(r.gcp_resource_name || String(r.request_id || "").slice(0, 8))}</strong><br><span style="font-size:10px;color:var(--muted);">${escapeHtml(r.resource_kind || "REQUEST")} (${escapeHtml(r.provisioning_model || "-")})</span></td>
-      <td style="font-size:11px;">${escapeHtml(r.owner_email || "-")}</td>
-      <td>${escapeHtml(r.gpu_count)}x ${escapeHtml(r.gpu_type)}<br><span style="font-size:10px;color:var(--muted);">${escapeHtml(r.vm_count || 1)}x ${escapeHtml(r.machine_type || "")} · ${escapeHtml(r.zone || r.region)}</span></td>
-      <td>$${escapeHtml(r.est_hourly_usd ?? "-")}</td>
-      <td><span class="badge ${badgeCls}">${escapeHtml(st)}</span>${errHtml}${noteHtml}</td>
-      <td class="actions-cell"></td>
-    `;
-    const actionsTd = tr.querySelector(".actions-cell");
-    if (st === "AWAITING_APPROVAL") {
-      const btnApprove = document.createElement("button");
-      btnApprove.className = "btn";
-      btnApprove.style.cssText = "background:var(--green);padding:3px 8px;font-size:11px;margin-right:4px;";
-      btnApprove.textContent = "Accept";
-      btnApprove.addEventListener("click", () => approveReq(r.request_id, summary));
-      actionsTd.appendChild(btnApprove);
-
-      const btnDecline = document.createElement("button");
-      btnDecline.className = "btn btn-secondary";
-      btnDecline.style.cssText = "padding:3px 8px;font-size:11px;margin-right:4px;";
-      btnDecline.textContent = "Decline";
-      btnDecline.addEventListener("click", () => declineReq(r.request_id));
-      actionsTd.appendChild(btnDecline);
-    }
-    const btnDel = document.createElement("button");
-    btnDel.className = "btn btn-danger";
-    btnDel.style.cssText = "padding:3px 8px;font-size:11px;";
-    btnDel.textContent = isLive ? "Teardown GCP & Delete" : "Delete";
-    btnDel.addEventListener("click", () => deleteReq(r.request_id, isLive));
-    actionsTd.appendChild(btnDel);
-
-    tbody.appendChild(tr);
-  });
-
-  const huntRes = await fetch("/api/hunts");
-  const huntData = await huntRes.json();
-  if (huntData.mcp_trace) appendTrace(huntData.mcp_trace);
-  const hl = document.getElementById("hunts-list");
-  hl.innerHTML = "";
-  const hunts = (huntData.result && huntData.result.hunts) || [];
-  if (!hunts.length) {
-    hl.textContent = "No hunts saved yet.";
-  } else {
-    hunts.forEach(h => {
-      const row = document.createElement("div");
-      row.style.cssText = "border-bottom:1px solid var(--border); padding:6px 0;";
-      row.innerHTML = `<strong>${escapeHtml(h.requested?.gpu_count)}x ${escapeHtml(h.requested?.gpu_type)}</strong> (${escapeHtml(h.requested?.geo_constraint)}) — <em>${escapeHtml(h.diagnosis)}</em>`;
-      hl.appendChild(row);
-    });
-  }
+  loadHistory();
 }
 
 async function deleteReq(id, isLive) {
   if (isLive && !confirm("Delete the LIVE GCP VM/Reservation and remove this request from Firestore?")) return;
-  const res = await fetch(`/api/requests/${encodeURIComponent(id)}`, {method: "DELETE"});
+  const res = await fetch(`/api/requests/${encodeURIComponent(id)}`, { method: "DELETE" });
   const data = await res.json();
   if (!res.ok) return alert(data.detail || "Delete failed");
-  if (data.mcp_trace) appendTrace(data.mcp_trace);
   loadHistory();
 }
 
-(async function initUser() {
+document.querySelectorAll("#status-filters .filter-pill").forEach(btn => {
+  btn.addEventListener("click", () => {
+    activeStatusFilter = btn.getAttribute("data-status") || "ALL";
+    document.querySelectorAll("#status-filters .filter-pill").forEach(b => b.classList.toggle("active", b === btn));
+    renderRequestsTable();
+  });
+});
+
+document.getElementById("req-search").addEventListener("input", e => {
+  searchQuery = String(e.target.value || "").trim().toLowerCase();
+  renderRequestsTable();
+});
+
+(async function initDashboard() {
   try {
     const res = await fetch("/api/me");
     const data = await res.json();
     document.getElementById("user-badge").textContent = `User: ${data.email}`;
+    liveProvisioningEnabled = Boolean(data.live_provisioning_enabled);
     const modeBadge = document.getElementById("mode-badge");
-    modeBadge.textContent = data.live_provisioning_enabled ? "Live Provisioning" : "Read-Only";
-    modeBadge.className = data.live_provisioning_enabled ? "badge badge-amber" : "badge badge-blue";
+    modeBadge.textContent = liveProvisioningEnabled ? "Live Provisioning" : "Read-Only";
+    modeBadge.className = liveProvisioningEnabled ? "badge badge-amber" : "badge badge-blue";
+    if (!liveProvisioningEnabled) {
+      document.getElementById("readonly-notice").classList.remove("hidden");
+    }
     if (data.auth_mode === "oauth") {
       document.getElementById("logout-form").classList.remove("hidden");
     }
-    vertexChatEnabled = Boolean(data.vertex_chat_enabled);
-    if (!vertexChatEnabled) {
-      document.getElementById("vertex-disabled-banner").classList.remove("hidden");
-      document.getElementById("chat-input").disabled = true;
-      document.getElementById("btn-chat").disabled = true;
-    }
     if (data.default_project) {
       document.getElementById("f-project").value = data.default_project;
-      document.getElementById("c-project").value = data.default_project;
     }
   } catch (_) {}
+  loadHistory();
 })();
 </script>
 </body>

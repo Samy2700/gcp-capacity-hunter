@@ -5,7 +5,6 @@ Deploys **Capacity Hunter** completely inside a customer's own GCP project:
   - 9 core APIs (7 in Terraform + 2 bootstrap APIs)
   - `+ secretmanager.googleapis.com` when OAuth mode + `use_secret_manager = true` (default)
   - `+ apigateway.googleapis.com`, `servicemanagement.googleapis.com`, `servicecontrol.googleapis.com` when `access_mode = "api_gateway"`
-  - `+ aiplatform.googleapis.com` **only** when `enable_vertex_chat = true` (default `false`)
 - Stores OAuth credentials (`MCP_OAUTH_PASSCODE`, `MCP_SESSION_SECRET`, `OIDC_CLIENT_SECRET`) in **Google Cloud Secret Manager** with per-secret `roles/secretmanager.secretAccessor` IAM bindings for `gpu-hunter-sa`
 - Creates an isolated `gpu-hunter` Firestore Native database
 - Creates least-privilege `gpu-hunter-sa` (Read-Only Compute + Spot Capacity Advisor + Logging + Firestore by default; adds `roles/compute.instanceAdmin.v1` + `roles/compute.futureReservationUser` only if `enable_live_provisioning = true`)
@@ -39,7 +38,7 @@ terraform apply \
   -var="image_uri=europe-west1-docker.pkg.dev/YOUR_PROJECT_ID/gpu-hunter/gpu-hunter-web-mcp:latest" \
   -var='authorized_members=["user:alice@company.com"]'
 ```
-Connect locally via `../connect_claude.sh $(terraform output -raw cloud_run_url)` (Claude Desktop, Claude Code & Gemini CLI) or open the Web UI in Chrome via `gcloud run services proxy`.
+Connect locally via `../connect_claude.sh $(terraform output -raw cloud_run_url)` (Claude Desktop) or open the Web UI in Chrome via `gcloud run services proxy`.
 
 ### 3. Strict Internal-Only / Zero-Public-IP Cloud Run (`constraints/run.allowedIngress`)
 If your organization policy forbids `INGRESS_TRAFFIC_ALL` on Cloud Run, combine `access_mode = "iam"` with `cloud_run_ingress`:
@@ -57,5 +56,4 @@ If your organization policy forbids `INGRESS_TRAFFIC_ALL` on Cloud Run, combine 
 
 ### 4. Security & Feature Toggles
 - **Lock live spend approvals to Web Dashboard clicks only:** `-var="allow_chat_approval=false"`
-- **Opt in to in-app Vertex AI Chat (Tab 2):** `-var="enable_vertex_chat=true"`
 - **Direct Cloud Run OAuth (`access_mode = "direct_oauth"`):** Sets `invoker_iam_disabled = true` on Cloud Run directly (requires org policy permitting public Cloud Run).

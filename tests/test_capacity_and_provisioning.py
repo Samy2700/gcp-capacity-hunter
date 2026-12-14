@@ -36,9 +36,17 @@ class _InMemoryReqStore:
 
     def create_request(self, payload: dict[str, Any]) -> dict[str, Any]:
         rid = f"req-{len(self.docs) + 1}"
-        doc = {"request_id": rid, **payload}
+        doc = {"request_id": rid, "status": "AWAITING_APPROVAL", **payload}
         self.docs[rid] = dict(doc)
         return dict(doc)
+
+    def list_requests(self, owner_email: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        items = [
+            dict(d)
+            for d in self.docs.values()
+            if not owner_email or d.get("owner_email", "").lower() == owner_email.lower()
+        ]
+        return items[:limit]
 
     def get_request(self, request_id: str, owner_email: str | None = None) -> dict[str, Any] | None:
         doc = self.docs.get(request_id)
@@ -48,23 +56,66 @@ class _InMemoryReqStore:
             raise PermissionError("belongs to a different user")
         return dict(doc)
 
-    def claim_for_provisioning(self, request_id: str, owner_email: str) -> dict[str, Any]:
+    def claim_for_provisioning(
+        self,
+        request_id: str,
+        owner_email: str,
+        call_source: str = "web_ui",
+    ) -> dict[str, Any]:
         doc = self.get_request(request_id, owner_email=owner_email)
         assert doc is not None
         if doc["status"] != "AWAITING_APPROVAL":
             raise ValueError(f"Cannot approve from {doc['status']}")
         self.docs[request_id]["status"] = "PROVISIONING"
+        self.docs[request_id]["approval_source"] = call_source
         return dict(self.docs[request_id])
 
-    def update_request_status(self, request_id: str, status: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    def update_request_status(
+        self,
+        request_id: str,
+        status: str,
+        extra: dict[str, Any] | None = None,
+        actor: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
         self.docs[request_id]["status"] = status
         if extra:
             self.docs[request_id].update(extra)
+        history = list(self.docs[request_id].get("status_history") or [])
+        history.append({"status": status, "actor": actor, "note": note})
+        self.docs[request_id]["status_history"] = history
         return dict(self.docs[request_id])
+
+    def decline_request(self, request_id: str, owner_email: str, reason: str = "") -> dict[str, Any]:
+        doc = self.get_request(request_id, owner_email=owner_email)
+        if not doc:
+            raise KeyError(request_id)
+        if doc["status"] != "AWAITING_APPROVAL":
+            raise ValueError(f"Cannot decline from {doc['status']}")
+        extra = {"declined_by": owner_email}
+        if reason.strip():
+            extra["decline_reason"] = reason.strip()
+        return self.update_request_status(request_id, "DECLINED", extra=extra, actor=owner_email, note=reason.strip())
 
     def delete_request(self, request_id: str, owner_email: str | None = None) -> bool:
         self.get_request(request_id, owner_email=owner_email)
         return self.docs.pop(request_id, None) is not None
+
+    def delete_hunt(self, hunt_id: str) -> bool:
+        before = len(self.hunts)
+        self.hunts = [h for h in self.hunts if h.get("hunt_id") != hunt_id]
+        return len(self.hunts) < before
+
+    def cleanup_finished_requests(self, owner_email: str) -> int:
+        to_delete = [
+            rid
+            for rid, d in self.docs.items()
+            if d.get("owner_email", "").lower() == owner_email.lower()
+            and d.get("status") in ("DECLINED", "FAILED")
+        ]
+        for rid in to_delete:
+            self.docs.pop(rid, None)
+        return len(to_delete)
 
 
 def test_resolve_machine_shape_all_families() -> None:
@@ -342,14 +393,257 @@ def test_mcp_default_project_id_and_chat_approval_guardrails(monkeypatch: pytest
         CURRENT_AUTH_EMAIL.reset(email_tok)
 
 
-def test_vertex_chat_opt_in_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("ENABLE_VERTEX_CHAT", raising=False)
+def test_firestore_store_summary_history_cleanup_and_delete_hunt() -> None:
+    from gpu_hunter_mcp.firestore_store import FirestoreStore, summarize_requests
+
+    collections: dict[str, dict[str, dict[str, Any]]] = {}
+
+    class _FakeSnap:
+        def __init__(self, doc_id: str, data: dict[str, Any] | None) -> None:
+            self.id = doc_id
+            self._data = dict(data) if data is not None else None
+            self.exists = data is not None
+
+        def to_dict(self) -> dict[str, Any]:
+            return dict(self._data or {})
+
+    class _FakeDocRef:
+        def __init__(self, col_name: str, doc_id: str) -> None:
+            self._col = collections.setdefault(col_name, {})
+            self._id = doc_id
+
+        def set(self, doc: dict[str, Any]) -> None:
+            self._col[self._id] = dict(doc)
+
+        def get(self, transaction: Any = None) -> _FakeSnap:  # noqa: ARG002
+            return _FakeSnap(self._id, self._col.get(self._id))
+
+        def update(self, updates: dict[str, Any]) -> None:
+            self._col[self._id].update(updates)
+
+        def delete(self) -> None:
+            self._col.pop(self._id, None)
+
+    class _FakeQuery:
+        def __init__(self, col_name: str, field: str, op: str, value: Any) -> None:
+            self._col_name = col_name
+            self._field = field
+            self._op = op
+            self._value = value
+
+        def stream(self) -> list[_FakeSnap]:
+            col = collections.get(self._col_name, {})
+            out: list[_FakeSnap] = []
+            for doc_id, d in col.items():
+                if self._op == "==" and d.get(self._field) == self._value:
+                    out.append(_FakeSnap(doc_id, d))
+            return out
+
+    class _FakeCollection:
+        def __init__(self, col_name: str) -> None:
+            self._col_name = col_name
+            collections.setdefault(col_name, {})
+
+        def document(self, doc_id: str) -> _FakeDocRef:
+            return _FakeDocRef(self._col_name, doc_id)
+
+        def where(self, field: str, op: str, value: Any) -> _FakeQuery:
+            return _FakeQuery(self._col_name, field, op, value)
+
+    class _FakeClient:
+        def collection(self, name: str) -> _FakeCollection:
+            return _FakeCollection(name)
+
+        def transaction(self) -> Any:
+            return object()
+
+    store = FirestoreStore(project_id="proj-test", database="gpu-hunter", client=_FakeClient())
+    hunt_id = store.save_hunt({"project_id": "proj-test", "gpu_type": "nvidia-l4", "region": "europe-west1", "candidates": []})
+    assert store.delete_hunt(hunt_id) is True
+    assert store.delete_hunt(hunt_id) is False
+
+    req_decline = store.create_request(
+        {
+            "owner_email": "alice@example.com",
+            "project_id": "proj-test",
+            "zone": "europe-west1-b",
+            "gpu_type": "nvidia-l4",
+            "gpu_count": 2,
+            "estimated_hourly_usd": 1.4,
+            "gcp_resource_name": "vm-decline",
+        }
+    )
+    assert len(req_decline["status_history"]) == 1
+    assert req_decline["status_history"][0]["status"] == "AWAITING_APPROVAL"
+
+    declined = store.decline_request(req_decline["request_id"], "alice@example.com", reason="Switched to H100")
+    assert declined["status"] == "DECLINED"
+    assert declined["decline_reason"] == "Switched to H100"
+    assert declined["status_history"][-1]["note"] == "Switched to H100"
+
+    req_live = store.create_request(
+        {
+            "owner_email": "alice@example.com",
+            "project_id": "proj-test",
+            "zone": "europe-west1-b",
+            "gpu_type": "nvidia-l4",
+            "gpu_count": 4,
+            "estimated_hourly_usd": 2.8,
+            "gcp_resource_name": "vm-live",
+        }
+    )
+    store.update_request_status(req_live["request_id"], "PROVISIONED", actor="alice@example.com", note="Done")
+
+    req_other = store.create_request(
+        {
+            "owner_email": "bob@example.com",
+            "project_id": "proj-test",
+            "zone": "europe-west1-b",
+            "gpu_type": "nvidia-l4",
+            "gpu_count": 1,
+            "estimated_hourly_usd": 0.7,
+            "gcp_resource_name": "vm-bob",
+        }
+    )
+    store.decline_request(req_other["request_id"], "bob@example.com", reason="Bob declined")
+
+    alice_items = store.list_requests(owner_email="alice@example.com")
+    summary = summarize_requests(alice_items)
+    assert summary["total"] == 2
+    assert summary["declined"] == 1
+    assert summary["provisioned"] == 1
+    assert summary["live_gpus"] == 4
+    assert summary["live_hourly_usd"] == 2.8
+
+    assert store.cleanup_finished_requests("alice@example.com") == 1
+    remaining_alice = store.list_requests(owner_email="alice@example.com")
+    assert [r["request_id"] for r in remaining_alice] == [req_live["request_id"]]
+    # Bob's declined record remains untouched
+    assert len(store.list_requests(owner_email="bob@example.com")) == 1
+
+
+def test_sync_gcp_operation_status_and_dashboard_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MCP_AUTH_MODE", raising=False)
+    store = _InMemoryReqStore()
+    monkeypatch.setattr("gpu_hunter_mcp.mcp_server.get_firestore_store", lambda: store)
+    monkeypatch.setattr("gpu_hunter_mcp.web_app.get_firestore_store", lambda: store)
+
+    # 1. ZoneOperationsClient reports DONE -> PROVISIONED
+    class _DoneOp:
+        status = "DONE"
+        error = None
+
+    monkeypatch.setattr(
+        provisioner.compute_v1,
+        "ZoneOperationsClient",
+        lambda: SimpleNamespace(get=lambda **_kw: _DoneOp()),
+    )
+    res_done = provisioner.sync_gcp_operation_status(
+        {
+            "status": "PROVISIONING",
+            "project_id": "proj-sync",
+            "zone": "europe-west1-b",
+            "operation_name": "operation-123",
+            "gcp_resource_name": "vm-sync",
+            "resource_kind": "VM_INSTANCE",
+        }
+    )
+    assert res_done["updated"] is True
+    assert res_done["status"] == "PROVISIONED"
+
+    # 2. ZoneOperationsClient reports error -> FAILED
+    class _ErrOp:
+        status = "DONE"
+        error = SimpleNamespace(errors=[SimpleNamespace(code="ZONE_RESOURCE_POOL_EXHAUSTED", message="Stockout")])
+
+    monkeypatch.setattr(
+        provisioner.compute_v1,
+        "ZoneOperationsClient",
+        lambda: SimpleNamespace(get=lambda **_kw: _ErrOp()),
+    )
+    res_err = provisioner.sync_gcp_operation_status(
+        {
+            "status": "PROVISIONING",
+            "project_id": "proj-sync",
+            "zone": "europe-west1-b",
+            "operation_name": "operation-456",
+            "gcp_resource_name": "vm-sync",
+            "resource_kind": "VM_INSTANCE",
+        }
+    )
+    assert res_err["updated"] is True
+    assert res_err["status"] == "FAILED"
+    assert "Stockout" in res_err["error"]
+
     client = TestClient(app)
     me = client.get("/api/me")
     assert me.status_code == 200
-    assert me.json()["vertex_chat_enabled"] is False
+    assert "vertex_chat_enabled" not in me.json()
+    default_owner = me.json()["email"]
 
-    chat = client.post("/api/chat", json={"message": "Find H100 GPUs"})
-    assert chat.status_code == 503
-    assert "--with-vertex-chat" in chat.json()["detail"]
+    # 3. Web Dashboard API routes: /api/me, /api/requests, /api/requests/{id}/sync, /api/requests/cleanup, /api/hunts/{id}
+    hunt_id = store.save_hunt({"project_id": "proj-sync", "gpu_type": "nvidia-l4", "region": "europe-west1"})
+    req = store.create_request(
+        {
+            "owner_email": default_owner,
+            "project_id": "proj-sync",
+            "zone": "europe-west1-b",
+            "gpu_type": "nvidia-l4",
+            "gpu_count": 1,
+            "est_hourly_usd": 0.7,
+            "gcp_resource_name": "vm-api-sync",
+            "operation_name": "operation-123",
+            "status": "PROVISIONING",
+        }
+    )
+    monkeypatch.setattr(
+        provisioner.compute_v1,
+        "ZoneOperationsClient",
+        lambda: SimpleNamespace(get=lambda **_kw: _DoneOp()),
+    )
+
+    sync_resp = client.post(f"/api/requests/{req['request_id']}/sync")
+    assert sync_resp.status_code == 200
+    assert sync_resp.json()["updated"] is True
+    assert sync_resp.json()["request"]["status"] == "PROVISIONED"
+
+    # 4. In-process bridge delegation to exercise /api/requests and /api/requests/{id}/decline cleanly
+    async def _fake_call_mcp_tool(tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        fn = getattr(mcp_server, tool_name)
+        return fn(**(arguments or {}))
+
+    monkeypatch.setattr("gpu_hunter_mcp.web_app.call_mcp_tool", _fake_call_mcp_tool)
+
+    # Declined item gets cleaned up, provisioned item remains
+    dec_req = store.create_request(
+        {
+            "owner_email": default_owner,
+            "project_id": "proj-sync",
+            "zone": "europe-west1-b",
+            "gpu_type": "nvidia-l4",
+            "gpu_count": 1,
+            "est_hourly_usd": 0.7,
+            "gcp_resource_name": "vm-api-dec",
+        }
+    )
+    dec_resp = client.post(
+        f"/api/requests/{dec_req['request_id']}/decline",
+        json={"reason": "No longer needed"},
+    )
+    assert dec_resp.status_code == 200
+    assert dec_resp.json()["result"]["declined"] is True
+    assert dec_resp.json()["result"]["request"]["status"] == "DECLINED"
+    assert dec_resp.json()["result"]["request"]["decline_reason"] == "No longer needed"
+
+    reqs_resp = client.get("/api/requests")
+    assert reqs_resp.status_code == 200
+    assert reqs_resp.json()["summary"]["provisioned"] == 1
+    assert reqs_resp.json()["summary"]["declined"] == 1
+
+    clean_resp = client.post("/api/requests/cleanup")
+    assert clean_resp.status_code == 200
+    assert clean_resp.json()["deleted_count"] == 1
+
+    del_hunt = client.delete(f"/api/hunts/{hunt_id}")
+    assert del_hunt.status_code == 200
+    assert del_hunt.json()["deleted"] is True

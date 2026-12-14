@@ -151,11 +151,11 @@ def propose_gpu_provisioning(
     )
     created = get_firestore_store().create_request(proposal)
     created["approval_guidance"] = (
-        "Approve via Web Dashboard Tab 3 (Accept) or ask the user to explicitly confirm the cost, "
+        "Approve via Web Dashboard Tab 1 (My Proposals & Approvals -> Accept) or ask the user to explicitly confirm the cost, "
         f"then call approve_gpu_request(request_id='{created['request_id']}', "
         f"confirm_resource_name='{created['gcp_resource_name']}')."
         if is_chat_approval_allowed()
-        else "Chat approval is locked by organization policy. Approve in the Capacity Hunter Web Dashboard -> Tab 3 (Approvals)."
+        else "Chat approval is locked by organization policy. Approve in the Capacity Hunter Web Dashboard -> Tab 1 (My Proposals & Approvals)."
     )
     return created
 
@@ -191,7 +191,7 @@ def approve_gpu_request(
                 "approved": False,
                 "error": (
                     "Chat approval is disabled by organization policy (ALLOW_CHAT_APPROVAL=false). "
-                    "Open the Capacity Hunter Web Dashboard -> Tab 3 (Approvals) to click Accept."
+                    "Open the Capacity Hunter Web Dashboard -> Tab 1 (My Proposals & Approvals) to click Accept."
                 ),
             }
         doc = store.get_request(request_id=request_id, owner_email=resolved_owner)
@@ -231,6 +231,8 @@ def approve_gpu_request(
         extra: dict = {
             "operation_name": exec_res["operation_name"],
             "gcp_resource_name": exec_res["gcp_resource_name"],
+            "approval_source": call_source,
+            "approved_by": resolved_owner,
         }
         if exec_res.get("message"):
             extra["operation_note"] = exec_res["message"]
@@ -244,16 +246,20 @@ def approve_gpu_request(
     updated = store.update_request_status(
         request_id,
         "FAILED",
-        extra={"error": exec_res["error"]},
+        extra={"error": exec_res["error"], "approval_source": call_source, "approved_by": resolved_owner},
     )
     return {"approved": False, "status": "FAILED", "error": exec_res["error"], "request": updated}
 
 
 @mcp.tool()
-def decline_gpu_request(request_id: str, owner_email: str = "") -> dict:
+def decline_gpu_request(request_id: str, reason: str = "", owner_email: str = "") -> dict:
     """Declines an AWAITING_APPROVAL request belonging to the authenticated user ($0 spent)."""
     resolved_owner = _effective_owner(owner_email)
-    updated = get_firestore_store().decline_request(request_id=request_id, owner_email=resolved_owner)
+    store = get_firestore_store()
+    if reason.strip():
+        updated = store.decline_request(request_id=request_id, owner_email=resolved_owner, reason=reason.strip())
+    else:
+        updated = store.decline_request(request_id=request_id, owner_email=resolved_owner)
     return {"declined": True, "request": updated}
 
 

@@ -47,7 +47,6 @@ locals {
       "artifactregistry.googleapis.com",
       "cloudbuild.googleapis.com",
     ],
-    var.enable_vertex_chat ? ["aiplatform.googleapis.com"] : [],
     local.use_secret_manager ? ["secretmanager.googleapis.com"] : [],
     local.use_api_gateway ? [
       "apigateway.googleapis.com",
@@ -62,7 +61,6 @@ locals {
       "roles/logging.viewer",
       "roles/datastore.user",
     ],
-    var.enable_vertex_chat ? ["roles/aiplatform.user"] : [],
     var.enable_live_provisioning ? [
       "roles/compute.instanceAdmin.v1",
       "roles/compute.futureReservationUser",
@@ -241,28 +239,12 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
         value = var.firestore_database_id
       }
       env {
-        name  = "ENABLE_VERTEX_CHAT"
-        value = var.enable_vertex_chat ? "true" : "false"
-      }
-      env {
         name  = "ENABLE_LIVE_PROVISIONING"
         value = var.enable_live_provisioning ? "true" : "false"
       }
       env {
         name  = "ALLOW_CHAT_APPROVAL"
         value = var.allow_chat_approval ? "true" : "false"
-      }
-      env {
-        name  = "VERTEX_PROJECT_ID"
-        value = var.project_id
-      }
-      env {
-        name  = "VERTEX_REGION"
-        value = var.vertex_region
-      }
-      env {
-        name  = "VERTEX_CLAUDE_MODEL"
-        value = var.claude_model
       }
       env {
         name  = "MCP_AUTH_MODE"

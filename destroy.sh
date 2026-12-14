@@ -357,7 +357,23 @@ while IFS=$'\t' read -r gw_name gw_loc; do
   [[ -z "${gw_name}" ]] && continue
   echo "  Deleting API Gateway '${gw_name}' (${gw_loc})..."
   gcloud api-gateway gateways delete "${gw_name}" --location="${gw_loc}" --project="${PROJECT_ID}" --quiet || true
-done < <(gcloud api-gateway gateways list --project="${PROJECT_ID}" --filter="name~capacity-hunter-gw" --format="value(name.basename(),name.segment(3))" --quiet 2>/dev/null || true)
+done < <(python3 - "$(gcloud api-gateway gateways list --project="${PROJECT_ID}" --format="json" --quiet 2>/dev/null || true)" <<'PY'
+import json, sys
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(0)
+try:
+    items = json.loads(raw)
+except Exception:
+    sys.exit(0)
+if isinstance(items, dict):
+    items = items.get("gateways") or []
+for item in items:
+    parts = str(item.get("name", "")).split("/")
+    if len(parts) >= 6 and "capacity-hunter-gw" in parts[-1]:
+        print(f"{parts[-1]}\t{parts[3]}")
+PY
+)
 
 while read -r cfg_id; do
   [[ -z "${cfg_id}" ]] && continue
