@@ -61,7 +61,7 @@ cd gcp-capacity-hunter
 
 ## Security, Flags & Cost
 
-* **Default Security (`13` APIs):** IAM-private Cloud Run (`invoker_iam_disabled = false`, zero `allUsers`), fronted by GCP API Gateway (`x-google-allow: configured`), OAuth 2.1 + PKCE (`S256`) + DCR/CIMD, secrets in Secret Manager (`roles/secretmanager.secretAccessor` per secret), and an isolated `gpu-hunter` Firestore Native DB.
+* **Default Security (`13` APIs):** IAM-private Cloud Run (`invoker_iam_disabled = false`, zero `allUsers`), fronted by GCP API Gateway (`x-google-allow: configured`), OAuth 2.1 + PKCE (`S256`) + DCR/CIMD, secrets in Secret Manager (`roles/secretmanager.secretAccessor` per secret), and an isolated `gcp-capacity-hunter` Firestore Native DB.
 * **Default SA Roles:** `roles/compute.viewer`, `roles/logging.viewer`, `roles/datastore.user` (`+ instanceAdmin.v1` & `futureReservationUser` only if Live Provisioning is enabled).
 * **Common Flags:** `--project <ID>`, `--region <REG>`, `--read-only` / `--live-provisioning`, `--users "a@co.com,b@co.com"`, `--show-info`, `--rotate-code`, `--sso`, `--web-ui-approval-only`, `--step-by-step`.
 * **Cost & Teardown:** Cloud Run scales to zero (`$0` idle compute); Secret Manager is `~$0.12/mo` (2 secrets); compute spend is **`$0`** unless Live Provisioning is enabled **and** you approve a proposal. Run `./destroy.sh` in Cloud Shell to remove all created GCP resources.

@@ -6,7 +6,7 @@ Deploys **Capacity Hunter** completely inside a customer's own GCP project:
   - `+ secretmanager.googleapis.com` when OAuth mode + `use_secret_manager = true` (default)
   - `+ apigateway.googleapis.com`, `servicemanagement.googleapis.com`, `servicecontrol.googleapis.com` when `access_mode = "api_gateway"`
 - Stores OAuth credentials (`MCP_OAUTH_PASSCODE`, `MCP_SESSION_SECRET`, `OIDC_CLIENT_SECRET`) in **Google Cloud Secret Manager** with per-secret `roles/secretmanager.secretAccessor` IAM bindings for `gpu-hunter-sa`
-- Creates an isolated `gpu-hunter` Firestore Native database
+- Creates an isolated `gcp-capacity-hunter` Firestore Native database
 - Creates least-privilege `gpu-hunter-sa` (Read-Only Compute + Spot Capacity Advisor + Logging + Firestore by default; adds `roles/compute.instanceAdmin.v1` + `roles/compute.futureReservationUser` only if `enable_live_provisioning = true`)
 - Deploys `gpu-hunter-web-mcp` to Cloud Run (Web UI at `/` + Streamable HTTP MCP at `/mcp`)
 - Optionally deploys a governed **GCP API Gateway** (`capacity-hunter-gw`) backed by `gpu-hunter-apigw-sa` so Cloud Run stays **100% IAM-protected** under `constraints/run.managed.requireInvokerIam` and `constraints/iam.allowedPolicyMemberDomains`

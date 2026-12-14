@@ -17,7 +17,7 @@ Cleanly removes all Capacity Hunter resources from a GCP project:
   - GCP API Gateway (capacity-hunter-gw, configs, capacity-hunter-api)
   - Cloud Run service (gpu-hunter-web-mcp)
   - Secret Manager secrets (capacity-hunter-*)
-  - Isolated Firestore Native database (gpu-hunter)
+  - Isolated Firestore Native database (gcp-capacity-hunter)
   - Artifact Registry repository (gpu-hunter)
   - Service Accounts (gpu-hunter-sa, gpu-hunter-apigw-sa)
 
@@ -312,7 +312,7 @@ echo "  Capacity Hunter resources to be PERMANENTLY deleted:"
 echo "    - GCP API Gateway:         capacity-hunter-gw, api configs & capacity-hunter-api"
 echo "    - Cloud Run v2 Service:    gpu-hunter-web-mcp (${REGION})"
 echo "    - Secret Manager Secrets:  capacity-hunter-oauth-passcode, capacity-hunter-session-secret, capacity-hunter-oidc-client-secret"
-echo "    - Isolated Firestore DB:   gpu-hunter (does NOT touch '(default)')"
+echo "    - Isolated Firestore DB:   gcp-capacity-hunter (does NOT touch '(default)')"
 echo "    - Artifact Registry Repo:  gpu-hunter (${REGION})"
 echo "    - Service Accounts:        gpu-hunter-sa & gpu-hunter-apigw-sa"
 echo ""
@@ -392,7 +392,7 @@ for sec in capacity-hunter-oauth-passcode capacity-hunter-session-secret capacit
 done
 
 # 4. Isolated Firestore database
-gcloud firestore databases delete --database="gpu-hunter" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
+gcloud firestore databases delete --database="gcp-capacity-hunter" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
 
 # 5. Artifact Registry repository
 gcloud artifacts repositories delete gpu-hunter --project="${PROJECT_ID}" --location="${REGION}" --quiet 2>/dev/null || true

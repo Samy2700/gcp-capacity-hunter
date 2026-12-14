@@ -24,7 +24,7 @@ variable "firestore_location" {
 variable "firestore_database_id" {
   description = "Firestore database ID."
   type        = string
-  default     = "gpu-hunter"
+  default     = "gcp-capacity-hunter"
 }
 
 variable "image_uri" {

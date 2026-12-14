@@ -747,7 +747,7 @@ echo "    - cloudresourcemanager.googleapis.com  (project & IAM policy reads)"
 echo "    - serviceusage.googleapis.com          (check/enable required APIs)"
 echo "    - compute.googleapis.com               (quotas, zones, reservations, Spot Advisor & Calendar Mode)"
 echo "    - logging.googleapis.com               (read ZONE_RESOURCE_POOL_EXHAUSTED stockout logs)"
-echo "    - firestore.googleapis.com             (isolated 'gpu-hunter' DB for hunts, proposals & OAuth)"
+echo "    - firestore.googleapis.com             (isolated 'gcp-capacity-hunter' DB for hunts, proposals & OAuth)"
 echo "    - run.googleapis.com                   (host Cloud Run Web UI & /mcp endpoint)"
 echo "    - iam.googleapis.com                   (create least-privilege service account(s))"
 echo "    - artifactregistry.googleapis.com      (store project-owned container image)"
@@ -763,7 +763,7 @@ fi
 echo ""
 echo "  GCP Resources to be created/updated:"
 echo "    - Artifact Registry repo:  gpu-hunter (${REGION})"
-echo "    - Firestore Native DB:     gpu-hunter (isolated from '(default)')"
+echo "    - Firestore Native DB:     gcp-capacity-hunter (isolated from '(default)')"
 echo "    - Service Account:         gpu-hunter-sa@${PROJECT_ID}.iam.gserviceaccount.com"
 echo "    - Service Account Roles:   ${SA_ROLES_DESC}"
 if [[ "${ACCESS_MODE}" != "iam" ]]; then
@@ -894,7 +894,7 @@ refresh_gcp_token
 pushd terraform >/dev/null
 tf_import_if_missing \
   "google_firestore_database.default" \
-  "projects/${PROJECT_ID}/databases/gpu-hunter"
+  "projects/${PROJECT_ID}/databases/gcp-capacity-hunter"
 tf_import_if_missing \
   "google_service_account.gpu_hunter_sa" \
   "projects/${PROJECT_ID}/serviceAccounts/gpu-hunter-sa@${PROJECT_ID}.iam.gserviceaccount.com"

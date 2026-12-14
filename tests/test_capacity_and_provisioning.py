@@ -457,7 +457,7 @@ def test_firestore_store_summary_history_cleanup_and_delete_hunt() -> None:
         def transaction(self) -> Any:
             return object()
 
-    store = FirestoreStore(project_id="proj-test", database="gpu-hunter", client=_FakeClient())
+    store = FirestoreStore(project_id="proj-test", database="gcp-capacity-hunter", client=_FakeClient())
     hunt_id = store.save_hunt({"project_id": "proj-test", "gpu_type": "nvidia-l4", "region": "europe-west1", "candidates": []})
     assert store.delete_hunt(hunt_id) is True
     assert store.delete_hunt(hunt_id) is False

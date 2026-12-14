@@ -587,7 +587,7 @@ class OAuthStore:
             self._sso_states: dict[str, dict[str, Any]] = {}
         else:
             resolved = project_id or os.getenv("FIRESTORE_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT")
-            db_name = database or os.getenv("FIRESTORE_DATABASE", "gpu-hunter")
+            db_name = database or os.getenv("FIRESTORE_DATABASE", "gcp-capacity-hunter")
             self.client = client or firestore.Client(project=resolved, database=db_name)
 
     def save_client(self, client_id: str, data: dict[str, Any]) -> None:
