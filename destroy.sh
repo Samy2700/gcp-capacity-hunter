@@ -341,6 +341,7 @@ if [[ "${HAS_MATCHING_STATE}" == "true" ]] && command -v terraform >/dev/null 2>
   fi
   export GOOGLE_OAUTH_ACCESS_TOKEN
   pushd terraform >/dev/null
+  terraform init -upgrade -input=false >/dev/null
   terraform destroy ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} \
     -var="project_id=${PROJECT_ID}" \
     -var="region=${REGION}" \
