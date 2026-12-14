@@ -331,34 +331,13 @@ if [[ "${STEP_BY_STEP}" == "true" ]]; then
   TF_APPROVE_ARGS=()
 fi
 
-if [[ "${HAS_MATCHING_STATE}" == "true" ]] && command -v terraform >/dev/null 2>&1; then
-  echo ""
-  echo "[1/2] Running Terraform destroy..."
-  GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)"
-  if [[ -z "${GOOGLE_OAUTH_ACCESS_TOKEN}" ]]; then
-    echo "Error: Could not obtain gcloud access token. Run 'gcloud auth login' first."
-    exit 1
-  fi
-  export GOOGLE_OAUTH_ACCESS_TOKEN
-  pushd terraform >/dev/null
-  terraform init -upgrade -input=false >/dev/null
-  terraform destroy ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} \
-    -var="project_id=${PROJECT_ID}" \
-    -var="region=${REGION}" \
-    -var="image_uri=${IMAGE_URI}" \
-    -var="access_mode=api_gateway" || true
-  popd >/dev/null
-fi
-
-echo ""
-echo "[2/2] Verifying & cleaning up any remaining Capacity Hunter resources via gcloud..."
-
-# 1. API Gateway (gateways -> api-configs -> api)
-while IFS=$'\t' read -r gw_name gw_loc; do
-  [[ -z "${gw_name}" ]] && continue
-  echo "  Deleting API Gateway '${gw_name}' (${gw_loc})..."
-  gcloud api-gateway gateways delete "${gw_name}" --location="${gw_loc}" --project="${PROJECT_ID}" --quiet || true
-done < <(python3 - "$(gcloud api-gateway gateways list --project="${PROJECT_ID}" --format="json" --quiet 2>/dev/null || true)" <<'PY'
+delete_capacity_hunter_gateways() {
+  local gw_name gw_loc
+  while IFS=$'\t' read -r gw_name gw_loc; do
+    [[ -z "${gw_name}" ]] && continue
+    echo "  Deleting API Gateway '${gw_name}' (${gw_loc})..."
+    gcloud api-gateway gateways delete "${gw_name}" --location="${gw_loc}" --project="${PROJECT_ID}" --quiet || true
+  done < <(python3 - "$(gcloud api-gateway gateways list --project="${PROJECT_ID}" --format="json" --quiet 2>/dev/null || true)" <<'PY'
 import json, sys
 raw = sys.argv[1].strip()
 if not raw:
@@ -374,7 +353,37 @@ for item in items:
     if len(parts) >= 6 and "capacity-hunter-gw" in parts[-1]:
         print(f"{parts[-1]}\t{parts[3]}")
 PY
-)
+  )
+}
+
+if [[ "${HAS_MATCHING_STATE}" == "true" ]] && command -v terraform >/dev/null 2>&1; then
+  echo ""
+  echo "[1/2] Deleting API Gateways (so ApiConfigs detach cleanly) & running Terraform destroy..."
+  # Delete live gateways before terraform destroy so ApiConfigs are never blocked by untracked or slow-detaching gateways
+  delete_capacity_hunter_gateways
+  unset GOOGLE_OAUTH_ACCESS_TOKEN
+  GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)"
+  if [[ -z "${GOOGLE_OAUTH_ACCESS_TOKEN}" ]]; then
+    echo "Error: Could not obtain gcloud access token. Run 'gcloud auth login' first."
+    exit 1
+  fi
+  export GOOGLE_OAUTH_ACCESS_TOKEN
+  pushd terraform >/dev/null
+  terraform init -upgrade -input=false >/dev/null
+  terraform state rm 'google_api_gateway_gateway.gpu_hunter[0]' >/dev/null 2>&1 || true
+  terraform destroy ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} \
+    -var="project_id=${PROJECT_ID}" \
+    -var="region=${REGION}" \
+    -var="image_uri=${IMAGE_URI}" \
+    -var="access_mode=api_gateway" || true
+  popd >/dev/null
+fi
+
+echo ""
+echo "[2/2] Verifying & cleaning up any remaining Capacity Hunter resources via gcloud..."
+
+# 1. API Gateway (gateways -> api-configs -> api)
+delete_capacity_hunter_gateways
 
 while read -r cfg_id; do
   [[ -z "${cfg_id}" ]] && continue
