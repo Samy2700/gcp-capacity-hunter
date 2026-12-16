@@ -35,3 +35,7 @@ class ProposeRequestInput(BaseModel):
 
 class DeclineRequestInput(BaseModel):
     reason: str = Field(default="", max_length=300)
+
+
+class AllowedUserInput(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)

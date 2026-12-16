@@ -11,6 +11,7 @@
 * **Approval-Gated Workflow (`8` MCP tools + Web Dashboard):**
   * **Tab 1 — My Proposals & Approvals:** Review pending `$0` proposals, inspect audit history and locked Compute Engine payloads, **Accept** / **Decline** (with reason), **Sync GCP** operation status, or **Teardown GCP & Delete** live resources.
   * **Tab 2 — GPU Capacity Hunt:** Run live capacity hunts directly in the browser, check Calendar Mode, and save proposals.
+  * **Tab 3 — Authorized Users (`Admin Only`):** Deployers/admins can add, rotate, or revoke teammate emails in one click from the Web Dashboard (persisted in Firestore `app_config/authorized_users`). Even without `--sso`, each added teammate automatically gets a unique, one-time personal access code stored only as a salted PBKDF2-SHA256 hash so users cannot impersonate one another.
   * **MCP Tools:** `hunt_gpu_capacity`, `check_future_capacity`, `list_recent_hunts`, `propose_gpu_provisioning` (`$0`), `list_my_requests`, `approve_gpu_request`, `decline_gpu_request`, and `delete_gpu_request`. *(No `project_id` needed in prompts — defaults to your deployed project.)*
 
 ---
