@@ -11,9 +11,19 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from gpu_hunter_mcp.auth_context import CURRENT_AUTH_EMAIL, CURRENT_CALL_SOURCE, resolve_user_email
-from gpu_hunter_mcp.firestore_store import summarize_requests
+from gpu_hunter_mcp.background_worker import run_worker_tick
+from gpu_hunter_mcp.firestore_store import summarize_missions, summarize_requests
 from gpu_hunter_mcp.mcp_client_bridge import call_mcp_tool, format_exception_chain
 from gpu_hunter_mcp.mcp_server import get_firestore_store, is_chat_approval_allowed, mcp
+from gpu_hunter_mcp.notifier import (
+    detect_and_validate_chat_webhook_url,
+    get_email_config_status,
+    get_notification_channels_status,
+    resolve_google_chat_webhook,
+    resolve_slack_webhook,
+    send_and_log_google_chat,
+    send_and_log_slack,
+)
 from gpu_hunter_mcp.oauth_provider import (
     SESSION_COOKIE_NAME,
     create_oauth_router,
@@ -27,6 +37,7 @@ from gpu_hunter_mcp.oauth_provider import (
     get_oauth_passcode,
     get_oauth_store,
     get_trusted_gateway_sa_email,
+    get_trusted_scheduler_sa_email,
     hash_user_passcode,
     is_admin_email,
     is_email_allowed,
@@ -36,14 +47,19 @@ from gpu_hunter_mcp.oauth_provider import (
     verify_bearer_token,
     verify_session_cookie_value,
     verify_trusted_gateway_token,
+    verify_trusted_scheduler_token,
 )
 from gpu_hunter_mcp.provisioner import sync_gcp_operation_status
 from gpu_hunter_mcp.schemas import (
     AllowedUserInput,
     CalendarCheckRequest,
     DeclineRequestInput,
+    GoogleChatWebhookInput,
     HuntRequest,
     ProposeRequestInput,
+    StartBackgroundHuntInput,
+    TestEmailInput,
+    UpdateBackgroundHuntInput,
 )
 
 
@@ -93,6 +109,7 @@ class MCPAuthAndPathMiddleware:
             or original_path in ("/login", "/logout")
             or original_path.startswith("/.well-known/")
             or original_path.startswith("/oauth/")
+            or original_path.startswith("/internal/")
         ):
             await self.app(scope, receive, send)
             return
@@ -219,8 +236,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="Capacity Hunter Web Dashboard + MCP Server",
-    version="1.0.0",
+    title="Capacity Hunter Web Dashboard + Autonomous Background MCP Server",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -257,12 +274,15 @@ async def api_me(request: Request) -> dict[str, Any]:
     user_email = resolve_user_email(request)
     return {
         "email": user_email,
+        "version": "2.0.0",
         "is_admin": is_admin_email(user_email),
         "default_project": os.getenv("GOOGLE_CLOUD_PROJECT", ""),
         "auth_mode": "oauth" if is_oauth_mode() else "iam",
         "sso_enabled": is_oidc_sso_configured(),
         "allow_chat_approval": is_chat_approval_allowed(),
         "live_provisioning_enabled": is_live_provisioning_enabled(),
+        "background_agent_enabled": True,
+        "email_notifications": get_email_config_status(),
         "access_profile": (
             "api_gateway"
             if get_trusted_gateway_sa_email()
@@ -542,3 +562,302 @@ async def api_delete_request(request_id: str, request: Request) -> dict[str, Any
         msg = format_exception_chain(exc)
         code = 403 if "different user" in msg else 500
         raise HTTPException(status_code=code, detail=f"Delete failed: {msg}") from exc
+
+
+# ----------------------------------------------------------------------
+# Internal Background Worker Tick (Cloud Scheduler OIDC IAM Only)
+# ----------------------------------------------------------------------
+
+
+@app.post("/internal/worker/tick")
+async def internal_worker_tick(request: Request) -> dict[str, Any]:
+    """
+    Private endpoint invoked by GCP Cloud Scheduler every 5 minutes using an OIDC ID token
+    minted by gpu-hunter-scheduler-sa. Never exposed via API Gateway.
+    """
+    trusted_scheduler = get_trusted_scheduler_sa_email()
+    auth_header = request.headers.get("authorization", "")
+    bearer = auth_header.split(" ", 1)[1].strip() if auth_header.lower().startswith("bearer ") else ""
+
+    if trusted_scheduler:
+        if not bearer or not verify_trusted_scheduler_token(bearer):
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: valid Cloud Scheduler OIDC token required.",
+            )
+    elif is_oauth_mode():
+        # Refuse unauthenticated calls in public OAuth mode if scheduler SA is not configured
+        client_host = request.client.host if request.client else ""
+        bridge = request.headers.get("x-internal-bridge-token", "")
+        if not (
+            client_host in ("127.0.0.1", "::1", "testclient")
+            and bridge
+            and hmac.compare_digest(bridge, get_internal_bridge_secret())
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: TRUSTED_SCHEDULER_SA_EMAIL is not configured.",
+            )
+
+    try:
+        return run_worker_tick(get_firestore_store())
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Worker tick failed: {format_exception_chain(exc)}") from exc
+
+
+# ----------------------------------------------------------------------
+# Background Hunt Missions & Email Alerts API (v2)
+# ----------------------------------------------------------------------
+
+
+@app.get("/api/missions")
+async def api_list_missions(request: Request) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    try:
+        store = get_firestore_store()
+        missions = store.list_missions(owner_email=owner, limit=50)
+        alerts = store.list_notification_logs(owner_email=owner, limit=30)
+        return {
+            "owner_email": owner,
+            "missions": missions,
+            "summary": summarize_missions(missions),
+            "alerts": alerts,
+            "unread_alerts_count": sum(1 for a in alerts if not a.get("read")),
+            "notification_channels": get_notification_channels_status(store, owner),
+            "email_notifications": get_email_config_status(),
+        }
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to list background hunts: {format_exception_chain(exc)}") from exc
+
+
+@app.post("/api/missions")
+async def api_start_mission(req: StartBackgroundHuntInput, request: Request) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    try:
+        args = {**req.model_dump(), "owner_email": owner}
+        result = await call_mcp_tool("start_background_hunt", args)
+        return {"result": result}
+    except BaseException as exc:
+        msg = format_exception_chain(exc)
+        code = 400 if ("Unsupported" in msg or "requires" in msg or "must be" in msg) else 500
+        raise HTTPException(status_code=code, detail=f"Failed to start background hunt: {msg}") from exc
+
+
+@app.get("/api/missions/{mission_id}")
+async def api_get_mission_details(mission_id: str, request: Request) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    try:
+        result = await call_mcp_tool("get_background_hunt_details", {"mission_id": mission_id, "owner_email": owner})
+        if isinstance(result, dict) and result.get("found") is False:
+            raise HTTPException(status_code=404, detail=result.get("error", "Mission not found."))
+        return {"result": result}
+    except HTTPException:
+        raise
+    except BaseException as exc:
+        msg = format_exception_chain(exc)
+        code = 403 if "different user" in msg else 500
+        raise HTTPException(status_code=code, detail=f"Failed to load mission details: {msg}") from exc
+
+
+@app.post("/api/missions/{mission_id}/action")
+async def api_update_mission(
+    mission_id: str,
+    body: UpdateBackgroundHuntInput,
+    request: Request,
+) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    try:
+        result = await call_mcp_tool(
+            "update_background_hunt",
+            {"mission_id": mission_id, "action": body.action, "owner_email": owner},
+        )
+        return {"result": result}
+    except BaseException as exc:
+        msg = format_exception_chain(exc)
+        code = 403 if "different user" in msg else 500
+        raise HTTPException(status_code=code, detail=f"Mission update failed: {msg}") from exc
+
+
+@app.post("/api/missions/{mission_id}/run-now")
+async def api_run_mission_now(mission_id: str, request: Request) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    try:
+        result = await call_mcp_tool("run_background_hunt_now", {"mission_id": mission_id, "owner_email": owner})
+        return {"result": result}
+    except BaseException as exc:
+        msg = format_exception_chain(exc)
+        code = 403 if "different user" in msg else (404 if "not found" in msg.lower() else 500)
+        raise HTTPException(status_code=code, detail=f"Immediate mission probe failed: {msg}") from exc
+
+
+@app.delete("/api/missions/{mission_id}")
+async def api_delete_mission(mission_id: str, request: Request) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    try:
+        deleted = get_firestore_store().delete_mission(mission_id=mission_id, owner_email=owner)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Mission '{mission_id}' not found.")
+        return {"mission_id": mission_id, "deleted": True}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Delete mission failed: {format_exception_chain(exc)}") from exc
+
+
+@app.get("/api/alerts")
+async def api_list_alerts(request: Request) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    try:
+        result = await call_mcp_tool("list_my_alerts", {"owner_email": owner, "limit": 50})
+        return {"result": result}
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load alerts: {format_exception_chain(exc)}") from exc
+
+
+@app.post("/api/alerts/mark-read")
+async def api_mark_alerts_read(request: Request) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    try:
+        marked = get_firestore_store().mark_notifications_read(owner_email=owner)
+        return {"owner_email": owner, "marked_read": marked}
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to mark alerts read: {format_exception_chain(exc)}") from exc
+
+
+@app.post("/api/alerts/test-email")
+async def api_test_email(request: Request, body: TestEmailInput | None = Body(default=None)) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    target = (body.to_email.strip() if body and body.to_email else "") or owner
+    try:
+        result = await call_mcp_tool("send_test_email_alert", {"to_email": target, "owner_email": owner})
+        return {"result": result}
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Test email failed: {format_exception_chain(exc)}") from exc
+
+
+@app.get("/api/notifications/settings")
+async def api_get_notification_settings(request: Request) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    try:
+        store = get_firestore_store()
+        return {
+            "owner_email": owner,
+            "notification_channels": get_notification_channels_status(store, owner),
+        }
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load notification settings: {format_exception_chain(exc)}") from exc
+
+
+@app.post("/api/notifications/google-chat")
+async def api_configure_chat_webhook(req: GoogleChatWebhookInput, request: Request) -> dict[str, Any]:
+    """Saves or disconnects a Slack or Google Chat Incoming Webhook (auto-detected by URL host)."""
+    owner = resolve_user_email(request)
+    raw_url = (req.webhook_url or "").strip()
+    channel = (req.channel or "auto").lower()
+
+    if not raw_url:
+        store = get_firestore_store()
+        if channel == "slack":
+            store.save_user_notification_settings(owner, slack_webhook_url="")
+        elif channel == "google_chat":
+            store.save_user_notification_settings(owner, google_chat_webhook_url="")
+        else:
+            store.save_user_notification_settings(owner, slack_webhook_url="", google_chat_webhook_url="")
+        return {
+            "result": {
+                "configured": False,
+                "disconnected": True,
+                "channel": channel,
+                "notification_channels": get_notification_channels_status(store, owner),
+            }
+        }
+
+    try:
+        detected, _ = detect_and_validate_chat_webhook_url(raw_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    tool_name = (
+        "configure_slack_notifications"
+        if detected == "slack"
+        else "configure_google_chat_notifications"
+    )
+    try:
+        result = await call_mcp_tool(
+            tool_name,
+            {"webhook_url": raw_url, "send_test": req.send_test, "owner_email": owner},
+        )
+        return {"result": result}
+    except BaseException as exc:
+        msg = format_exception_chain(exc)
+        code = 400 if "webhook URL" in msg else 500
+        raise HTTPException(status_code=code, detail=msg) from exc
+
+
+@app.post("/api/alerts/test-google-chat")
+async def api_test_chat_bot(request: Request) -> dict[str, Any]:
+    """Sends a test bot card to whichever chat channel(s) are connected (Slack and/or Google Chat)."""
+    owner = resolve_user_email(request)
+    store = get_firestore_store()
+    slack_url, _ = resolve_slack_webhook(store, owner)
+    gchat_url, _ = resolve_google_chat_webhook(store, owner)
+    if not slack_url and not gchat_url:
+        raise HTTPException(
+            status_code=400,
+            detail="No Slack or Google Chat webhook is connected yet. Paste a webhook URL in Step 1 first.",
+        )
+
+    deliveries: list[dict[str, Any]] = []
+    try:
+        if slack_url:
+            deliveries.append(
+                send_and_log_slack(
+                    store=store,
+                    owner_email=owner,
+                    webhook_url=slack_url,
+                    event_type="TEST",
+                    headline="Test Alert from Capacity Hunter Bot",
+                    summary="If you can read this in Slack, your autonomous 7-day GPU hunting bot notifications are working!",
+                    facts=[
+                        ("Account", owner),
+                        ("Channel", "Slack Bot"),
+                        ("Scheduler", "Checks every 5 minutes in the background"),
+                    ],
+                    next_steps=[
+                        "Start a 7-day background hunt in Tab 3 (Background Hunts) or ask Claude.",
+                    ],
+                )
+            )
+        if gchat_url:
+            deliveries.append(
+                send_and_log_google_chat(
+                    store=store,
+                    owner_email=owner,
+                    webhook_url=gchat_url,
+                    event_type="TEST",
+                    headline="Test Alert from Capacity Hunter Bot",
+                    summary="If you can read this in Google Chat, your autonomous GPU hunting bot notifications are working!",
+                    facts=[
+                        ("Account", owner),
+                        ("Channel", "Google Chat Bot"),
+                        ("Scheduler", "Checks every 5 minutes in the background"),
+                    ],
+                    next_steps=[
+                        "Start a 7-day background hunt in Tab 3 (Background Hunts) or ask Claude.",
+                    ],
+                )
+            )
+        primary = deliveries[0]
+        return {
+            "result": {
+                "ok": all(d.get("ok") for d in deliveries),
+                "status": primary["status"],
+                "provider": primary["provider"],
+                "error": "; ".join(d["error"] for d in deliveries if d.get("error")),
+                "deliveries": deliveries,
+            }
+        }
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Chat bot test failed: {format_exception_chain(exc)}") from exc

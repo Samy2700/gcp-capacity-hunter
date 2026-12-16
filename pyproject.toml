@@ -1,7 +1,7 @@
 [project]
 name = "gpu-hunter-web-mcp"
-version = "1.0.0"
-description = "Capacity Hunter: Customer-hosted GCP GPU capacity discovery, Advice APIs, and approval-gated provisioning MCP Server & Web Dashboard."
+version = "2.0.0"
+description = "Capacity Hunter v2: Autonomous 7-day background GCP GPU capacity hunting, email alerts, Advice APIs, and approval-gated provisioning MCP Server & Web Dashboard."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

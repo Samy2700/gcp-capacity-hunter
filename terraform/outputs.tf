@@ -65,3 +65,13 @@ output "allow_chat_approval" {
   description = "Whether live spend approvals are permitted in AI chat (true) or restricted strictly to the Web Dashboard (false)."
   value       = var.allow_chat_approval
 }
+
+output "scheduler_job_name" {
+  description = "Cloud Scheduler job driving the autonomous 7-day background GPU hunting loop."
+  value       = var.enable_background_scheduler ? google_cloud_scheduler_job.background_hunter_tick[0].name : ""
+}
+
+output "scheduler_sa_email" {
+  description = "Dedicated least-privilege Service Account used by Cloud Scheduler to invoke /internal/worker/tick."
+  value       = var.enable_background_scheduler ? google_service_account.scheduler_sa[0].email : ""
+}

@@ -34,7 +34,7 @@ EOF
 done
 
 echo "========================================================"
-echo "  Capacity Hunter v1.0 — Clean GCP Teardown"
+echo "  Capacity Hunter v2.0 — Clean GCP Teardown"
 echo "========================================================"
 echo ""
 
@@ -310,11 +310,12 @@ echo "  Teardown Method:  $([[ "${HAS_MATCHING_STATE}" == "true" ]] && echo "Ter
 echo ""
 echo "  Capacity Hunter resources to be PERMANENTLY deleted:"
 echo "    - GCP API Gateway:         capacity-hunter-gw, api configs & capacity-hunter-api"
+echo "    - Cloud Scheduler Job:     capacity-hunter-tick (${REGION})"
 echo "    - Cloud Run v2 Service:    gpu-hunter-web-mcp (${REGION})"
-echo "    - Secret Manager Secrets:  capacity-hunter-oauth-passcode, capacity-hunter-session-secret, capacity-hunter-oidc-client-secret"
+echo "    - Secret Manager Secrets:  capacity-hunter-* (OAuth & Email secrets)"
 echo "    - Isolated Firestore DB:   gcp-capacity-hunter (does NOT touch '(default)')"
 echo "    - Artifact Registry Repo:  gpu-hunter (${REGION})"
-echo "    - Service Accounts:        gpu-hunter-sa & gpu-hunter-apigw-sa"
+echo "    - Service Accounts:        gpu-hunter-sa, gpu-hunter-apigw-sa & gpu-hunter-scheduler-sa"
 echo ""
 echo "  Note: Enabled GCP APIs remain enabled so other workloads in '${PROJECT_ID}' are not disrupted."
 echo "========================================================"
@@ -393,11 +394,14 @@ done < <(gcloud api-gateway api-configs list --api="capacity-hunter-api" --proje
 
 gcloud api-gateway apis delete "capacity-hunter-api" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
 
+# 1b. Cloud Scheduler job
+gcloud scheduler jobs delete capacity-hunter-tick --location="${REGION}" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
+
 # 2. Cloud Run service
 gcloud run services delete gpu-hunter-web-mcp --project="${PROJECT_ID}" --region="${REGION}" --quiet 2>/dev/null || true
 
 # 3. Secret Manager secrets
-for sec in capacity-hunter-oauth-passcode capacity-hunter-session-secret capacity-hunter-oidc-client-secret; do
+for sec in capacity-hunter-oauth-passcode capacity-hunter-session-secret capacity-hunter-oidc-client-secret capacity-hunter-smtp-password capacity-hunter-resend-api-key capacity-hunter-sendgrid-api-key; do
   gcloud secrets delete "${sec}" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
 done
 
@@ -409,6 +413,7 @@ gcloud artifacts repositories delete gpu-hunter --project="${PROJECT_ID}" --loca
 
 # 6. Dedicated Service Accounts
 gcloud iam service-accounts delete "gpu-hunter-apigw-sa@${PROJECT_ID}.iam.gserviceaccount.com" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
+gcloud iam service-accounts delete "gpu-hunter-scheduler-sa@${PROJECT_ID}.iam.gserviceaccount.com" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
 gcloud iam service-accounts delete "gpu-hunter-sa@${PROJECT_ID}.iam.gserviceaccount.com" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
 
 # 7. Clean stale local Terraform state for this project

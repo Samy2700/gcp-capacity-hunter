@@ -2,7 +2,7 @@ swagger: "2.0"
 info:
   title: capacity-hunter-mcp-gateway
   description: Governed HTTPS API Gateway for Capacity Hunter (Private IAM Cloud Run + OAuth 2.1 / Corporate OIDC SSO)
-  version: "1.0.0"
+  version: "2.0.0"
 schemes:
   - https
 x-google-allow: configured
@@ -436,6 +436,183 @@ paths:
           in: path
           required: true
           type: string
+      responses:
+        "200":
+          description: OK
+  /api/missions:
+    get:
+      summary: List Background GPU Hunt Missions & Alerts
+      operationId: apiMissionsGet
+      responses:
+        "200":
+          description: OK
+    post:
+      summary: Start Autonomous Background GPU Hunt Mission
+      operationId: apiMissionsPost
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiMissionsOptions
+      responses:
+        "200":
+          description: OK
+  /api/missions/{mission_id}:
+    get:
+      summary: Get Background Mission Details & Audit Events
+      operationId: apiMissionGet
+      parameters:
+        - name: mission_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+    delete:
+      summary: Delete Background Mission Record
+      operationId: apiMissionDelete
+      parameters:
+        - name: mission_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiMissionOptions
+      parameters:
+        - name: mission_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+  /api/missions/{mission_id}/action:
+    post:
+      summary: Pause, Resume, or Cancel Background Mission
+      operationId: apiMissionAction
+      parameters:
+        - name: mission_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiMissionActionOptions
+      parameters:
+        - name: mission_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+  /api/missions/{mission_id}/run-now:
+    post:
+      summary: Trigger Immediate Background Mission Check
+      operationId: apiMissionRunNow
+      parameters:
+        - name: mission_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiMissionRunNowOptions
+      parameters:
+        - name: mission_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+  /api/alerts:
+    get:
+      summary: List Email Notification Alerts
+      operationId: apiAlertsGet
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiAlertsOptions
+      responses:
+        "200":
+          description: OK
+  /api/alerts/mark-read:
+    post:
+      summary: Mark Email Alerts as Read
+      operationId: apiAlertsMarkRead
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiAlertsMarkReadOptions
+      responses:
+        "200":
+          description: OK
+  /api/alerts/test-email:
+    post:
+      summary: Send Test Email Alert
+      operationId: apiAlertsTestEmail
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiAlertsTestEmailOptions
+      responses:
+        "200":
+          description: OK
+  /api/alerts/test-google-chat:
+    post:
+      summary: Send Test Google Chat Bot Card
+      operationId: apiAlertsTestGoogleChat
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiAlertsTestGoogleChatOptions
+      responses:
+        "200":
+          description: OK
+  /api/notifications/settings:
+    get:
+      summary: Get User Notification Channel Settings
+      operationId: apiNotificationSettingsGet
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiNotificationSettingsOptions
+      responses:
+        "200":
+          description: OK
+  /api/notifications/google-chat:
+    post:
+      summary: Save or Disconnect Google Chat Incoming Webhook
+      operationId: apiNotificationsGoogleChatPost
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiNotificationsGoogleChatOptions
       responses:
         "200":
           description: OK

@@ -6,7 +6,10 @@ locals {
   )
   use_oauth             = local.effective_access_mode != "iam"
   use_api_gateway       = local.effective_access_mode == "api_gateway"
-  use_secret_manager    = local.use_oauth && var.use_secret_manager
+  has_smtp_password     = nonsensitive(var.smtp_password != "")
+  has_resend_api_key    = nonsensitive(var.resend_api_key != "")
+  has_sendgrid_api_key  = nonsensitive(var.sendgrid_api_key != "")
+  use_secret_manager    = (local.use_oauth || local.has_smtp_password || local.has_resend_api_key || local.has_sendgrid_api_key) && var.use_secret_manager
   oidc_auth_enabled     = local.use_oauth && var.oidc_client_id != ""
   passcode_auth_enabled = local.use_oauth && (var.enable_passcode_auth != null ? var.enable_passcode_auth : var.oidc_client_id == "")
 
@@ -48,6 +51,7 @@ locals {
       "cloudbuild.googleapis.com",
     ],
     local.use_secret_manager ? ["secretmanager.googleapis.com"] : [],
+    var.enable_background_scheduler ? ["cloudscheduler.googleapis.com"] : [],
     local.use_api_gateway ? [
       "apigateway.googleapis.com",
       "servicemanagement.googleapis.com",
@@ -118,6 +122,16 @@ resource "google_service_account" "apigw_sa" {
   depends_on = [google_project_service.apis]
 }
 
+# 3c. Dedicated least-privilege Service Account for Cloud Scheduler -> Cloud Run /internal/worker/tick
+resource "google_service_account" "scheduler_sa" {
+  count        = var.enable_background_scheduler ? 1 : 0
+  project      = var.project_id
+  account_id   = "gpu-hunter-scheduler-sa"
+  display_name = "Capacity Hunter Background Scheduler Service Account"
+
+  depends_on = [google_project_service.apis]
+}
+
 # 4. Bind least-privilege IAM roles to gpu-hunter-sa
 resource "google_project_iam_member" "sa_roles" {
   for_each = local.sa_roles
@@ -128,7 +142,7 @@ resource "google_project_iam_member" "sa_roles" {
 
 # 4b. Google Cloud Secret Manager secrets for OAuth credentials (per-secret least-privilege IAM)
 resource "google_secret_manager_secret" "oauth_session_secret" {
-  count     = local.use_secret_manager ? 1 : 0
+  count     = local.use_secret_manager && local.use_oauth ? 1 : 0
   project   = var.project_id
   secret_id = "capacity-hunter-session-secret"
 
@@ -140,13 +154,13 @@ resource "google_secret_manager_secret" "oauth_session_secret" {
 }
 
 resource "google_secret_manager_secret_version" "oauth_session_secret" {
-  count       = local.use_secret_manager ? 1 : 0
+  count       = local.use_secret_manager && local.use_oauth ? 1 : 0
   secret      = google_secret_manager_secret.oauth_session_secret[0].id
   secret_data = coalesce(var.oauth_session_secret, "__AUTO__")
 }
 
 resource "google_secret_manager_secret_iam_member" "oauth_session_secret_accessor" {
-  count     = local.use_secret_manager ? 1 : 0
+  count     = local.use_secret_manager && local.use_oauth ? 1 : 0
   project   = var.project_id
   secret_id = google_secret_manager_secret.oauth_session_secret[0].secret_id
   role      = "roles/secretmanager.secretAccessor"
@@ -205,6 +219,85 @@ resource "google_secret_manager_secret_iam_member" "oidc_client_secret_accessor"
   member    = "serviceAccount:${google_service_account.gpu_hunter_sa.email}"
 }
 
+# 4c. Optional Secret Manager secrets for live email notifications (SMTP / Resend / SendGrid)
+resource "google_secret_manager_secret" "smtp_password" {
+  count     = local.use_secret_manager && local.has_smtp_password ? 1 : 0
+  project   = var.project_id
+  secret_id = "capacity-hunter-smtp-password"
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_version" "smtp_password" {
+  count       = local.use_secret_manager && local.has_smtp_password ? 1 : 0
+  secret      = google_secret_manager_secret.smtp_password[0].id
+  secret_data = var.smtp_password
+}
+
+resource "google_secret_manager_secret_iam_member" "smtp_password_accessor" {
+  count     = local.use_secret_manager && local.has_smtp_password ? 1 : 0
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.smtp_password[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.gpu_hunter_sa.email}"
+}
+
+resource "google_secret_manager_secret" "resend_api_key" {
+  count     = local.use_secret_manager && local.has_resend_api_key ? 1 : 0
+  project   = var.project_id
+  secret_id = "capacity-hunter-resend-api-key"
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_version" "resend_api_key" {
+  count       = local.use_secret_manager && local.has_resend_api_key ? 1 : 0
+  secret      = google_secret_manager_secret.resend_api_key[0].id
+  secret_data = var.resend_api_key
+}
+
+resource "google_secret_manager_secret_iam_member" "resend_api_key_accessor" {
+  count     = local.use_secret_manager && local.has_resend_api_key ? 1 : 0
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.resend_api_key[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.gpu_hunter_sa.email}"
+}
+
+resource "google_secret_manager_secret" "sendgrid_api_key" {
+  count     = local.use_secret_manager && local.has_sendgrid_api_key ? 1 : 0
+  project   = var.project_id
+  secret_id = "capacity-hunter-sendgrid-api-key"
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_version" "sendgrid_api_key" {
+  count       = local.use_secret_manager && local.has_sendgrid_api_key ? 1 : 0
+  secret      = google_secret_manager_secret.sendgrid_api_key[0].id
+  secret_data = var.sendgrid_api_key
+}
+
+resource "google_secret_manager_secret_iam_member" "sendgrid_api_key_accessor" {
+  count     = local.use_secret_manager && local.has_sendgrid_api_key ? 1 : 0
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.sendgrid_api_key[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.gpu_hunter_sa.email}"
+}
+
 # 5. Deploy Cloud Run service (Web UI + /mcp Streamable HTTP endpoint)
 # Note: In both 'iam' and 'api_gateway' modes, invoker_iam_disabled stays FALSE so Cloud Run
 # remains 100% IAM-protected and compliant with constraints/run.managed.requireInvokerIam.
@@ -218,6 +311,7 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
 
   template {
     service_account = google_service_account.gpu_hunter_sa.email
+    timeout         = "300s"
 
     containers {
       image = var.image_uri
@@ -272,7 +366,7 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
       }
 
       dynamic "env" {
-        for_each = local.use_secret_manager ? [1] : []
+        for_each = local.use_secret_manager && local.use_oauth ? [1] : []
         content {
           name = "MCP_SESSION_SECRET"
           value_source {
@@ -328,6 +422,86 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
         value = local.use_api_gateway ? google_service_account.apigw_sa[0].email : ""
       }
       env {
+        name  = "TRUSTED_SCHEDULER_SA_EMAIL"
+        value = var.enable_background_scheduler ? google_service_account.scheduler_sa[0].email : ""
+      }
+      env {
+        name  = "SMTP_HOST"
+        value = var.smtp_host
+      }
+      env {
+        name  = "SMTP_PORT"
+        value = tostring(var.smtp_port)
+      }
+      env {
+        name  = "SMTP_USERNAME"
+        value = var.smtp_username
+      }
+      env {
+        name  = "EMAIL_FROM"
+        value = var.email_from
+      }
+
+      dynamic "env" {
+        for_each = local.use_secret_manager && local.has_smtp_password ? [1] : []
+        content {
+          name = "SMTP_PASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.smtp_password[0].secret_id
+              version = basename(google_secret_manager_secret_version.smtp_password[0].name)
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = !local.use_secret_manager && local.has_smtp_password ? [1] : []
+        content {
+          name  = "SMTP_PASSWORD"
+          value = var.smtp_password
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.use_secret_manager && local.has_resend_api_key ? [1] : []
+        content {
+          name = "RESEND_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.resend_api_key[0].secret_id
+              version = basename(google_secret_manager_secret_version.resend_api_key[0].name)
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = !local.use_secret_manager && local.has_resend_api_key ? [1] : []
+        content {
+          name  = "RESEND_API_KEY"
+          value = var.resend_api_key
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.use_secret_manager && local.has_sendgrid_api_key ? [1] : []
+        content {
+          name = "SENDGRID_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.sendgrid_api_key[0].secret_id
+              version = basename(google_secret_manager_secret_version.sendgrid_api_key[0].name)
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = !local.use_secret_manager && local.has_sendgrid_api_key ? [1] : []
+        content {
+          name  = "SENDGRID_API_KEY"
+          value = var.sendgrid_api_key
+        }
+      }
+      env {
         name  = "PUBLIC_BASE_URL"
         value = var.public_base_url
       }
@@ -373,6 +547,12 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
     google_secret_manager_secret_iam_member.oauth_passcode_accessor,
     google_secret_manager_secret_version.oidc_client_secret,
     google_secret_manager_secret_iam_member.oidc_client_secret_accessor,
+    google_secret_manager_secret_version.smtp_password,
+    google_secret_manager_secret_iam_member.smtp_password_accessor,
+    google_secret_manager_secret_version.resend_api_key,
+    google_secret_manager_secret_iam_member.resend_api_key_accessor,
+    google_secret_manager_secret_version.sendgrid_api_key,
+    google_secret_manager_secret_iam_member.sendgrid_api_key_accessor,
   ]
 }
 
@@ -394,6 +574,47 @@ resource "google_cloud_run_v2_service_iam_member" "apigw_invoker" {
   name     = google_cloud_run_v2_service.gpu_hunter.name
   role     = "roles/run.invoker"
   member   = "serviceAccount:${google_service_account.apigw_sa[0].email}"
+}
+
+# 6c. Grant ONLY the dedicated Cloud Scheduler Service Account roles/run.invoker
+resource "google_cloud_run_v2_service_iam_member" "scheduler_invoker" {
+  count    = var.enable_background_scheduler ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.gpu_hunter.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.scheduler_sa[0].email}"
+}
+
+# 6d. GCP Cloud Scheduler job driving the autonomous 7-day background hunting loop every 5 minutes
+resource "google_cloud_scheduler_job" "background_hunter_tick" {
+  count            = var.enable_background_scheduler ? 1 : 0
+  project          = var.project_id
+  region           = var.region
+  name             = "capacity-hunter-tick"
+  description      = "Triggers Capacity Hunter v2 autonomous background GPU hunt & provisioning sync tick."
+  schedule         = var.background_tick_schedule
+  time_zone        = "Etc/UTC"
+  attempt_deadline = "320s"
+
+  retry_config {
+    retry_count = 1
+  }
+
+  http_target {
+    http_method = "POST"
+    uri         = "${google_cloud_run_v2_service.gpu_hunter.uri}/internal/worker/tick"
+
+    oidc_token {
+      service_account_email = google_service_account.scheduler_sa[0].email
+      audience              = google_cloud_run_v2_service.gpu_hunter.uri
+    }
+  }
+
+  depends_on = [
+    google_project_service.apis,
+    google_cloud_run_v2_service_iam_member.scheduler_invoker,
+  ]
 }
 
 # 7. Governed GCP API Gateway (Enterprise Zero-Trust public HTTPS front door to IAM-private Cloud Run)

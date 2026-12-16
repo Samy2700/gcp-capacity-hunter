@@ -217,6 +217,10 @@ def get_trusted_gateway_sa_email() -> str:
     return os.getenv("TRUSTED_GATEWAY_SA_EMAIL", "").strip().lower()
 
 
+def get_trusted_scheduler_sa_email() -> str:
+    return os.getenv("TRUSTED_SCHEDULER_SA_EMAIL", "").strip().lower()
+
+
 def get_internal_bridge_secret() -> str:
     return _INTERNAL_BRIDGE_SECRET
 
@@ -654,13 +658,15 @@ def _verify_upstream_id_token(
     return payload
 
 
-def verify_trusted_gateway_token(token: str, expected_audience: str | None = None) -> dict[str, Any] | None:
-    """Verifies a Google OIDC identity token minted by GCP API Gateway's service account."""
-    trusted_sa = get_trusted_gateway_sa_email()
+def _verify_trusted_google_sa_token(
+    token: str,
+    trusted_sa: str,
+    expected_audience: str | None = None,
+) -> dict[str, Any] | None:
     if not trusted_sa or not token or token.count(".") != 2:
         return None
 
-    cache_key = hash_secret(f"{token}:{expected_audience or ''}")
+    cache_key = hash_secret(f"{trusted_sa}:{token}:{expected_audience or ''}")
     now = time.time()
     cached = _gateway_token_cache.get(cache_key)
     if cached and cached[0] > now:
@@ -688,6 +694,24 @@ def verify_trusted_gateway_token(token: str, expected_audience: str | None = Non
         return payload
     except Exception:
         return None
+
+
+def verify_trusted_gateway_token(token: str, expected_audience: str | None = None) -> dict[str, Any] | None:
+    """Verifies a Google OIDC identity token minted by GCP API Gateway's service account."""
+    return _verify_trusted_google_sa_token(
+        token=token,
+        trusted_sa=get_trusted_gateway_sa_email(),
+        expected_audience=expected_audience,
+    )
+
+
+def verify_trusted_scheduler_token(token: str, expected_audience: str | None = None) -> dict[str, Any] | None:
+    """Verifies a Google OIDC identity token minted by Cloud Scheduler's dedicated service account."""
+    return _verify_trusted_google_sa_token(
+        token=token,
+        trusted_sa=get_trusted_scheduler_sa_email(),
+        expected_audience=expected_audience,
+    )
 
 
 class OAuthStore:

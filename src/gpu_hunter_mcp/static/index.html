@@ -435,12 +435,12 @@
     <div>
       <h1>
         Capacity Hunter
-        <span class="badge badge-green">v1.0</span>
+        <span class="badge badge-green">v2.0</span>
         <span id="mode-badge" class="badge badge-blue">Read-Only</span>
         <span id="user-badge" class="badge badge-neutral">User: loading...</span>
         <span id="admin-badge" class="badge badge-green hidden">Admin</span>
       </h1>
-      <span class="subtitle">Customer-Hosted GCP GPU Proposals, Approvals &amp; Live Capacity Discovery</span>
+      <span class="subtitle">Autonomous 7-Day GCP GPU Background Hunting, Email Alerts &amp; Approval-Gated Provisioning</span>
     </div>
     <div class="header-actions">
       <form id="logout-form" method="post" action="/logout" class="hidden" style="margin:0;">
@@ -459,8 +459,12 @@
         <button id="tab-btn-hunt" class="tab-btn" role="tab" aria-selected="false" onclick="switchTab('hunt', this)">
           2. GPU Capacity Hunt
         </button>
+        <button id="tab-btn-missions" class="tab-btn" role="tab" aria-selected="false" onclick="switchTab('missions', this)">
+          3. Background Hunts
+          <span id="tab-missions-pill" class="tab-count hidden">0</span>
+        </button>
         <button id="tab-btn-users" class="tab-btn hidden" role="tab" aria-selected="false" onclick="switchTab('users', this)">
-          3. Authorized Users
+          4. Authorized Users
           <span id="tab-users-pill" class="tab-count">0</span>
         </button>
       </div>
@@ -600,7 +604,10 @@
               Query live Spot Capacity Advisor
             </label>
           </div>
-          <button id="btn-hunt" class="btn" onclick="runHunt()">Run Capacity Hunt</button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary" onclick="prefillMissionFromHunt()">Schedule 7-Day Background Hunt →</button>
+            <button id="btn-hunt" class="btn" onclick="runHunt()">Run Capacity Hunt</button>
+          </div>
         </div>
 
         <div id="hunt-output" class="hidden">
@@ -661,7 +668,237 @@
       </section>
 
       <!-- ===================================================================
-           TAB 3 (ADMIN ONLY): AUTHORIZED USERS (FIRESTORE)
+           TAB 3: AUTONOMOUS BACKGROUND HUNTS & GOOGLE CHAT BOT ALERTS (v2)
+           =================================================================== -->
+      <section id="tab-missions" class="hidden" role="tabpanel" aria-labelledby="tab-btn-missions">
+        <!-- STEP 1: SLACK OR GOOGLE CHAT BOT CONNECTION -->
+        <div id="gchat-card" class="card" style="background:var(--subtle); margin-bottom:16px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+            <div>
+              <h3 style="margin:0; font-size:15px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                Step 1 · Where should the bot notify you? (Slack or Google Chat)
+                <span id="gchat-status-badge" class="badge badge-amber">Not Connected</span>
+              </h3>
+              <div id="gchat-status-detail" class="muted" style="font-size:12px; margin-top:4px;">
+                Paste a Slack or Google Chat Incoming Webhook URL so the Capacity Hunter bot posts rich cards directly to you when GPUs open up.
+              </div>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-secondary hidden" id="btn-test-gchat" onclick="sendTestGoogleChat()">Send Test Message</button>
+              <button type="button" class="btn btn-sm btn-secondary hidden" id="btn-disconnect-gchat" onclick="disconnectGoogleChat()">Disconnect</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="loadMissions()">Refresh</button>
+            </div>
+          </div>
+
+          <div class="admin-add-row" style="margin-top:12px; margin-bottom:8px;">
+            <input id="gchat-webhook-input" type="url" style="max-width:560px;" placeholder="Paste Slack (https://hooks.slack.com/services/...) or Google Chat Webhook URL" />
+            <button type="button" class="btn btn-green" id="btn-save-gchat" onclick="saveGoogleChatWebhook()">Save &amp; Test Bot</button>
+          </div>
+
+          <details style="font-size:12px; color:var(--muted); margin-top:4px;">
+            <summary style="cursor:pointer; font-weight:600; color:var(--blue);">How do I get a Slack Webhook URL? (Takes 30 seconds)</summary>
+            <ol style="margin:6px 0 0 18px; padding:0; line-height:1.6;">
+              <li>Open <a href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">api.slack.com/apps</a> &rarr; <strong>Create New App</strong> &rarr; <strong>From scratch</strong> &rarr; name it <code>Capacity Hunter</code> &rarr; pick your Slack workspace.</li>
+              <li>In the left sidebar click <strong>Incoming Webhooks</strong> &rarr; toggle <strong>Activate Incoming Webhooks</strong> to <strong>On</strong>.</li>
+              <li>Click <strong>Add New Webhook to Workspace</strong> &rarr; choose a channel (e.g. <code>#gpu-alerts</code>) &rarr; click <strong>Allow</strong>.</li>
+              <li>Copy the <code>https://hooks.slack.com/services/...</code> URL, paste it above, and click <strong>Save &amp; Test Bot</strong>!</li>
+            </ol>
+            <div style="margin-top:6px;">
+              <em>Using Google Chat instead?</em> In any Space where you are a Manager: Space name &rarr; <strong>Apps &amp; integrations</strong> &rarr; <strong>Add webhooks</strong> &rarr; paste the <code>https://chat.googleapis.com/v1/spaces/...</code> URL above.
+            </div>
+          </details>
+          <div id="gchat-inline-status" class="inline-status hidden" style="margin-top:10px; margin-bottom:0;"></div>
+
+          <div style="margin-top:12px; padding-top:12px; border-top:1px dashed var(--border); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:13px;">Desktop Browser Pop-Ups (Zero External Accounts)</strong>
+              <span id="browser-notif-badge" class="badge badge-neutral" style="margin-left:6px;">Off</span>
+              <div id="browser-notif-detail" class="muted" style="font-size:11.5px; margin-top:2px;">
+                Get native OS pop-up alerts on your screen while this tab is open (auto-checks every 30s — 100% inside GCP, no Slack/Email needed).
+              </div>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" id="btn-enable-browser-notif" onclick="enableBrowserNotifications()">Enable Browser Alerts</button>
+              <button type="button" class="btn btn-sm btn-secondary hidden" id="btn-test-browser-notif" onclick="sendTestBrowserPopup()">Test Pop-Up</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- KPI STRIP -->
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Active Hunts</div>
+            <div class="kpi-value" id="kpi-m-active">0</div>
+            <div class="kpi-sub">Checks automatically every 5 min</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">GPUs Found / Secured</div>
+            <div class="kpi-value" id="kpi-m-matched">0</div>
+            <div class="kpi-sub" id="kpi-m-matched-sub">0 provisioned &middot; 0 waiting approval</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Total Background Checks</div>
+            <div class="kpi-value" id="kpi-m-attempts">0</div>
+            <div class="kpi-sub">$0 AI cost deterministic engine</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Unread Bot Alerts</div>
+            <div class="kpi-value" id="kpi-m-alerts">0</div>
+            <div class="kpi-sub">Google Chat &amp; alert history</div>
+          </div>
+        </div>
+
+        <!-- STEP 2: SIMPLE BACKGROUND HUNT LAUNCHER -->
+        <div class="card" style="background:var(--subtle); margin-bottom:16px;">
+          <h3 style="margin:0 0 4px; font-size:15px;">Step 2 · Start a Background Hunt</h3>
+          <div class="muted" style="font-size:12px; margin-bottom:12px;">
+            Tell the agent what GPU you want. It runs in the background inside GCP even when Claude and your laptop are closed, and pings you in Google Chat when capacity appears.
+          </div>
+
+          <div class="form-grid">
+            <div>
+              <label for="m-gpu">1. Which GPU do you need?</label>
+              <select id="m-gpu">
+                <option value="nvidia-b200">NVIDIA B200 (180GB — A4)</option>
+                <option value="nvidia-h200-141gb">NVIDIA H200 (141GB — A3 Ultra)</option>
+                <option value="nvidia-h100-mega-80gb">NVIDIA H100 Mega (80GB — A3 Mega)</option>
+                <option value="nvidia-h100-80gb" selected>NVIDIA H100 (80GB — A3 High)</option>
+                <option value="nvidia-a100-80gb">NVIDIA A100 (80GB — A2 Ultra)</option>
+                <option value="nvidia-tesla-a100">NVIDIA A100 (40GB — A2 High)</option>
+                <option value="nvidia-l4">NVIDIA L4 (24GB — G2)</option>
+                <option value="nvidia-tesla-t4">NVIDIA T4 (16GB — N1)</option>
+              </select>
+            </div>
+            <div>
+              <label for="m-count">2. How many GPUs?</label>
+              <input id="m-count" type="number" min="1" value="8" />
+            </div>
+            <div>
+              <label for="m-geo">3. Where (Region)?</label>
+              <select id="m-geo">
+                <option value="EU" selected>Europe (EU)</option>
+                <option value="US">United States (US)</option>
+                <option value="APAC">Asia-Pacific (APAC)</option>
+                <option value="GLOBAL">Anywhere (Global)</option>
+              </select>
+            </div>
+            <div>
+              <label for="m-duration">4. Hunt for how many days? (1–30)</label>
+              <input id="m-duration" type="number" min="1" max="30" value="7" />
+            </div>
+            <div>
+              <label for="m-action-mode">5. When found, what should the bot do?</label>
+              <select id="m-action-mode" onchange="onMissionActionModeChange()">
+                <option value="NOTIFY_AND_PROPOSE" selected>Ask Me First ($0 — Recommended)</option>
+                <option value="NOTIFY_ONLY">Just Notify Me ($0)</option>
+                <option value="AUTO_PROVISION">Auto-Reserve Immediately (Budget Capped)</option>
+              </select>
+            </div>
+            <div>
+              <label for="m-max-hourly">6. Max Budget Cap (USD/hr)</label>
+              <input id="m-max-hourly" type="number" min="0.1" step="0.5" placeholder="Optional (required for Auto-Reserve)" />
+            </div>
+          </div>
+
+          <div id="m-mode-explainer" class="diag-box" style="margin-top:10px; font-size:12px;">
+            <strong>Ask Me First ($0):</strong> When capacity appears, the bot prepares a ready-to-approve proposal in Tab 1 and pings you in Google Chat. Zero spend until you click Accept.
+          </div>
+
+          <details style="margin-top:12px;">
+            <summary style="cursor:pointer; font-size:12.5px; font-weight:600; color:var(--muted);">Advanced Options (Consumption Model, Zones, Check Frequency, Calendar Mode)</summary>
+            <div class="form-grid" style="margin-top:10px;">
+              <div>
+                <label for="m-model">Consumption Model</label>
+                <select id="m-model">
+                  <option value="ANY" selected>Any Best Available</option>
+                  <option value="ON_DEMAND">On-Demand</option>
+                  <option value="SPOT">Spot (Lower Cost)</option>
+                  <option value="DWS_FLEX_START">DWS Flex-Start</option>
+                  <option value="RESERVATION">Reservation</option>
+                </select>
+              </div>
+              <div>
+                <label for="m-kind">Target Resource Type</label>
+                <select id="m-kind">
+                  <option value="VM_INSTANCE" selected>VM Instance (Spot / DWS / On-Demand)</option>
+                  <option value="RESERVATION">Reservation (On-Demand Only)</option>
+                </select>
+              </div>
+              <div>
+                <label for="m-interval">Check Frequency</label>
+                <select id="m-interval">
+                  <option value="5" selected>Every 5 minutes</option>
+                  <option value="15">Every 15 minutes</option>
+                  <option value="30">Every 30 minutes</option>
+                  <option value="60">Every 1 hour</option>
+                </select>
+              </div>
+              <div>
+                <label for="m-min-spot">Min Spot Availability Score</label>
+                <select id="m-min-spot">
+                  <option value="0.0">Any Spot Score</option>
+                  <option value="0.4" selected>Medium or High (&ge; 40%)</option>
+                  <option value="0.7">High Only (&ge; 70%)</option>
+                </select>
+              </div>
+              <div>
+                <label for="m-zones">Specific Zones Only (optional)</label>
+                <input id="m-zones" placeholder="e.g. europe-west4-a, europe-west1-b" />
+              </div>
+              <div>
+                <label for="m-notify-email">Optional Email Alert Address</label>
+                <input id="m-notify-email" type="email" placeholder="Optional (if SMTP/Resend configured)" />
+              </div>
+            </div>
+            <div style="margin-top:10px; display:flex; gap:16px; flex-wrap:wrap;">
+              <label style="display:flex; align-items:center; gap:6px; margin:0; font-size:12.5px;">
+                <input id="m-calendar" type="checkbox" checked style="width:auto;" />
+                Also alert if a future Calendar Mode reservation window opens
+              </label>
+              <label style="display:flex; align-items:center; gap:6px; margin:0; font-size:12.5px;">
+                <input id="m-fallback" type="checkbox" checked style="width:auto;" />
+                Allow equivalent fallback GPUs
+              </label>
+            </div>
+          </details>
+
+          <div style="margin-top:14px; display:flex; justify-content:flex-end;">
+            <button type="button" id="btn-start-mission" class="btn btn-green" onclick="startBackgroundMission()">Start Background Hunt</button>
+          </div>
+          <div id="mission-form-status" class="inline-status hidden" style="margin-top:10px; margin-bottom:0;"></div>
+        </div>
+
+        <!-- STEP 3: ACTIVE & PAST MISSIONS -->
+        <h3 style="margin:0 0 8px; font-size:15px;">Step 3 · Your Background Hunts</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>GPU Target</th>
+                <th>Action Mode</th>
+                <th>Checks &amp; Time Left</th>
+                <th>Current Status</th>
+                <th>Controls</th>
+              </tr>
+            </thead>
+            <tbody id="missions-rows">
+              <tr><td colspan="5" class="muted">Loading background hunts...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- STEP 4: NOTIFICATION LOG -->
+        <div style="margin-top:22px; padding-top:16px; border-top:1px solid var(--border);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+            <h3 style="margin:0; font-size:15px;">Recent Bot Notifications</h3>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="markAllAlertsRead()">Mark All Read</button>
+          </div>
+          <div id="alerts-list" class="muted" style="font-size:12.5px;">No notifications yet.</div>
+        </div>
+      </section>
+
+      <!-- ===================================================================
+           TAB 4 (ADMIN ONLY): AUTHORIZED USERS (FIRESTORE)
            =================================================================== -->
       <section id="tab-users" class="hidden" role="tabpanel" aria-labelledby="tab-btn-users">
         <div id="admin-users-card">
@@ -751,7 +988,7 @@ function gcpConsoleResourceUrl(r) {
 }
 
 function switchTab(name, btn) {
-  ["approvals", "hunt", "users"].forEach(t => {
+  ["approvals", "hunt", "missions", "users"].forEach(t => {
     const el = document.getElementById("tab-" + t);
     if (el) el.classList.add("hidden");
   });
@@ -764,6 +1001,7 @@ function switchTab(name, btn) {
   btn.classList.add("active");
   btn.setAttribute("aria-selected", "true");
   if (name === "approvals") loadHistory();
+  if (name === "missions") loadMissions();
   if (name === "users") loadAllowedUsers();
 }
 
@@ -1546,12 +1784,734 @@ async function removeAllowedUser(email, btnEl) {
   }
 }
 
+let allMissions = [];
+let allAlerts = [];
+const expandedMissionIds = new Set();
+const missionEventsCache = {};
+let browserNotifInitialized = false;
+let missionPollTimer = null;
+const SEEN_ALERTS_KEY = "capacity_hunter_seen_alerts_v2";
+const BROWSER_NOTIF_PREF_KEY = "capacity_hunter_browser_notif_enabled";
+
+function getSeenAlertIds() {
+  try {
+    const raw = localStorage.getItem(SEEN_ALERTS_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function saveSeenAlertIds(seenSet) {
+  try {
+    const trimmed = Array.from(seenSet).slice(-100);
+    localStorage.setItem(SEEN_ALERTS_KEY, JSON.stringify(trimmed));
+  } catch (_) {}
+}
+
+function isBrowserNotifEnabled() {
+  if (typeof Notification === "undefined") return false;
+  if (Notification.permission !== "granted") return false;
+  try {
+    return localStorage.getItem(BROWSER_NOTIF_PREF_KEY) !== "false";
+  } catch (_) {
+    return true;
+  }
+}
+
+function updateBrowserNotifUi() {
+  const badge = document.getElementById("browser-notif-badge");
+  const detail = document.getElementById("browser-notif-detail");
+  const btnEnable = document.getElementById("btn-enable-browser-notif");
+  const btnTest = document.getElementById("btn-test-browser-notif");
+  if (!badge || !btnEnable) return;
+
+  if (typeof Notification === "undefined") {
+    badge.textContent = "Unsupported";
+    badge.className = "badge badge-neutral";
+    detail.textContent = "Your current browser does not support desktop notifications.";
+    btnEnable.classList.add("hidden");
+    btnTest.classList.add("hidden");
+    return;
+  }
+
+  if (Notification.permission === "denied") {
+    badge.textContent = "Blocked in Browser";
+    badge.className = "badge badge-red";
+    detail.textContent = "Notifications are blocked for this site. Click the lock/site-settings icon in Chrome's address bar to Allow notifications.";
+    btnEnable.textContent = "Retry Permission";
+    btnEnable.classList.remove("hidden");
+    btnTest.classList.add("hidden");
+    return;
+  }
+
+  if (isBrowserNotifEnabled()) {
+    badge.textContent = "Active (30s auto-check)";
+    badge.className = "badge badge-green";
+    detail.textContent = "Desktop pop-up alerts are ON. Keep this tab open (even in the background) to receive instant OS notifications when GPUs are found.";
+    btnEnable.textContent = "Pause Browser Alerts";
+    btnEnable.className = "btn btn-sm btn-secondary";
+    btnTest.classList.remove("hidden");
+  } else {
+    badge.textContent = "Off";
+    badge.className = "badge badge-neutral";
+    detail.textContent = "Get native OS pop-up alerts on your screen while this tab is open (auto-checks every 30s — 100% inside GCP, no Slack/Email needed).";
+    btnEnable.textContent = "Enable Browser Alerts";
+    btnEnable.className = "btn btn-sm";
+    btnTest.classList.add("hidden");
+  }
+}
+
+function fireDesktopPopup(title, body, { tag = "", openTab = "missions" } = {}) {
+  if (!isBrowserNotifEnabled()) return false;
+  try {
+    const n = new Notification(title, {
+      body: String(body || "").slice(0, 240),
+      tag: tag || undefined,
+    });
+    n.onclick = () => {
+      window.focus();
+      const targetTab = openTab === "approvals" ? "approvals" : "missions";
+      const tabBtn = document.getElementById(targetTab === "approvals" ? "tab-btn-approvals" : "tab-btn-missions");
+      if (tabBtn) switchTab(targetTab, tabBtn);
+      n.close();
+    };
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function enableBrowserNotifications() {
+  if (typeof Notification === "undefined") {
+    alert("Desktop notifications are not supported by this browser.");
+    return;
+  }
+  if (isBrowserNotifEnabled()) {
+    try { localStorage.setItem(BROWSER_NOTIF_PREF_KEY, "false"); } catch (_) {}
+    updateBrowserNotifUi();
+    return;
+  }
+  const perm = Notification.permission === "granted"
+    ? "granted"
+    : await Notification.requestPermission();
+  if (perm === "granted") {
+    try { localStorage.setItem(BROWSER_NOTIF_PREF_KEY, "true"); } catch (_) {}
+    updateBrowserNotifUi();
+    sendTestBrowserPopup();
+  } else {
+    updateBrowserNotifUi();
+  }
+}
+
+function sendTestBrowserPopup() {
+  const ok = fireDesktopPopup(
+    "Capacity Hunter Bot",
+    "Desktop pop-up alerts are active! You'll get a banner like this the moment GPUs appear.",
+    { tag: "capacity-hunter-test-" + Date.now(), openTab: "missions" }
+  );
+  if (!ok) {
+    alert("Could not show pop-up. Make sure Chrome/OS notifications are allowed for this site.");
+  }
+}
+
+function checkAndFireNewBrowserAlerts(alertsList) {
+  const seen = getSeenAlertIds();
+  if (!browserNotifInitialized) {
+    // Seed existing alerts on initial page load so we never spam historical notifications
+    (alertsList || []).forEach(a => {
+      if (a && a.notification_id) seen.add(a.notification_id);
+    });
+    saveSeenAlertIds(seen);
+    browserNotifInitialized = true;
+    return;
+  }
+
+  let changed = false;
+  (alertsList || []).slice().reverse().forEach(a => {
+    if (!a || !a.notification_id) return;
+    if (seen.has(a.notification_id)) return;
+    seen.add(a.notification_id);
+    changed = true;
+    if (!a.read && isBrowserNotifEnabled()) {
+      const subject = String(a.subject || "Capacity Hunter Alert").replace(/^\[Capacity Hunter\]\s*/i, "");
+      const evType = String(a.event_type || "").toUpperCase();
+      const targetTab = (evType === "PROPOSAL_CREATED" || evType === "PROVISIONED") ? "approvals" : "missions";
+      const firstLine = String(a.body_text || "").split("\n").find(line => line.trim() && !line.startsWith("=")) || subject;
+      fireDesktopPopup(
+        `Capacity Hunter Bot · ${evType || "ALERT"}`,
+        `${subject}\n${firstLine}`,
+        { tag: a.notification_id, openTab: targetTab }
+      );
+    }
+  });
+  if (changed) saveSeenAlertIds(seen);
+}
+
+function startMissionAutoPolling() {
+  if (missionPollTimer) return;
+  missionPollTimer = setInterval(() => {
+    loadMissions(true);
+  }, 30000);
+}
+
+function showMissionFormStatus(msg, isError = false) {
+  const el = document.getElementById("mission-form-status");
+  if (!el) return;
+  if (!msg) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  el.textContent = msg;
+  el.classList.toggle("error", Boolean(isError));
+  el.classList.remove("hidden");
+}
+
+function onMissionActionModeChange() {
+  const mode = document.getElementById("m-action-mode").value;
+  const capInput = document.getElementById("m-max-hourly");
+  const box = document.getElementById("m-mode-explainer");
+  if (mode === "AUTO_PROVISION") {
+    capInput.placeholder = "REQUIRED (e.g. 35.0)";
+    if (box) {
+      box.innerHTML = "<strong>Auto-Reserve Immediately (Budget Capped):</strong> As soon as matching GPUs appear under your $/hr cap, the bot immediately creates the VM/Reservation (with automatic zone failover on stockout) and pings you in Google Chat.";
+    }
+  } else if (mode === "NOTIFY_ONLY") {
+    capInput.placeholder = "Optional budget filter (e.g. 35.0)";
+    if (box) {
+      box.innerHTML = "<strong>Just Notify Me ($0):</strong> When capacity appears, the bot sends you a Google Chat message with the available zones and prices. Nothing is created.";
+    }
+  } else {
+    capInput.placeholder = "Optional (required for Auto-Reserve)";
+    if (box) {
+      box.innerHTML = "<strong>Ask Me First ($0):</strong> When capacity appears, the bot prepares a ready-to-approve proposal in Tab 1 and pings you in Google Chat. Zero spend until you click Accept.";
+    }
+  }
+}
+
+function prefillMissionFromHunt() {
+  document.getElementById("m-gpu").value = document.getElementById("f-gpu").value;
+  document.getElementById("m-count").value = document.getElementById("f-count").value;
+  document.getElementById("m-model").value = document.getElementById("f-model").value;
+  document.getElementById("m-geo").value = document.getElementById("f-geo").value;
+  document.getElementById("m-fallback").checked = document.getElementById("f-fallback").checked;
+  switchTab("missions", document.getElementById("tab-btn-missions"));
+}
+
+function showGchatStatus(msg, isError = false) {
+  const el = document.getElementById("gchat-inline-status");
+  if (!el) return;
+  if (!msg) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  el.textContent = msg;
+  el.classList.toggle("error", Boolean(isError));
+  el.classList.remove("hidden");
+}
+
+function renderNotificationChannels(channels) {
+  const slack = (channels && channels.slack) || {};
+  const gchat = (channels && channels.google_chat) || {};
+  const badge = document.getElementById("gchat-status-badge");
+  const detail = document.getElementById("gchat-status-detail");
+  const btnTest = document.getElementById("btn-test-gchat");
+  const btnDisc = document.getElementById("btn-disconnect-gchat");
+  const input = document.getElementById("gchat-webhook-input");
+  if (!badge) return;
+
+  const connected = [];
+  if (slack.configured) connected.push(`Slack (${slack.masked_url || "connected"})`);
+  if (gchat.configured) connected.push(`Google Chat (${gchat.masked_url || "connected"})`);
+
+  if (connected.length > 0) {
+    badge.textContent = slack.configured && gchat.configured
+      ? "Slack + Google Chat Connected"
+      : (slack.configured ? "Slack Connected" : "Google Chat Connected");
+    badge.className = "badge badge-green";
+    detail.textContent = `Bot alerts active -> ${connected.join(" · ")}`;
+    btnTest.classList.remove("hidden");
+    btnDisc.classList.remove("hidden");
+    input.placeholder = "Connected! Paste another Slack or Google Chat Webhook URL to add/replace...";
+  } else {
+    badge.textContent = "Not Connected";
+    badge.className = "badge badge-amber";
+    detail.textContent = "Paste a Slack or Google Chat Incoming Webhook URL so the Capacity Hunter bot posts rich cards directly to you when GPUs open up.";
+    btnTest.classList.add("hidden");
+    btnDisc.classList.add("hidden");
+    input.placeholder = "Paste Slack (https://hooks.slack.com/services/...) or Google Chat Webhook URL";
+  }
+}
+
+async function saveGoogleChatWebhook() {
+  const input = document.getElementById("gchat-webhook-input");
+  const btn = document.getElementById("btn-save-gchat");
+  const url = input.value.trim();
+  if (!url) {
+    showGchatStatus("Paste a Slack (https://hooks.slack.com/services/...) or Google Chat (https://chat.googleapis.com/v1/spaces/...) webhook URL.", true);
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "Saving & Testing...";
+  showGchatStatus("");
+  try {
+    const res = await fetch("/api/notifications/google-chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ webhook_url: url, channel: "auto", send_test: true }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showGchatStatus(data.detail || `Failed to save webhook (HTTP ${res.status})`, true);
+      return;
+    }
+    input.value = "";
+    const r = data.result || {};
+    renderNotificationChannels(r.notification_channels);
+    const td = r.test_delivery || {};
+    const label = r.channel === "slack" ? "Slack" : "Google Chat";
+    if (td.status === "SENT") {
+      showGchatStatus(`Connected! A test card was just posted by Capacity Hunter Bot into your ${label} channel.`);
+    } else if (td.error) {
+      showGchatStatus(`Saved webhook, but ${label} returned an error: ${td.error}`, true);
+    } else {
+      showGchatStatus(`${label} webhook saved!`);
+    }
+    loadMissions();
+  } catch (err) {
+    showGchatStatus(`Could not save webhook: ${err.message || err}`, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Save & Test Bot";
+  }
+}
+
+async function sendTestGoogleChat() {
+  const btn = document.getElementById("btn-test-gchat");
+  btn.disabled = true;
+  btn.textContent = "Sending...";
+  showGchatStatus("");
+  try {
+    const res = await fetch("/api/alerts/test-google-chat", { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showGchatStatus(data.detail || "Test message failed.", true);
+      return;
+    }
+    const r = data.result || {};
+    if (r.status === "SENT") {
+      const ch = r.provider === "slack" ? "Slack" : "Google Chat";
+      showGchatStatus(`Test card posted by Capacity Hunter Bot to ${ch}!`);
+    } else {
+      showGchatStatus(`Bot delivery error: ${r.error || "Unknown error"}`, true);
+    }
+    loadMissions();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Send Test Message";
+  }
+}
+
+async function disconnectGoogleChat() {
+  if (!confirm("Disconnect Slack / Google Chat bot notifications for your account?")) return;
+  showGchatStatus("");
+  const res = await fetch("/api/notifications/google-chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ webhook_url: "", channel: "all", send_test: false }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    showGchatStatus(data.detail || "Failed to disconnect.", true);
+    return;
+  }
+  renderNotificationChannels((data.result && data.result.notification_channels) || {});
+  showGchatStatus("Chat bot notifications disconnected.");
+  loadMissions();
+}
+
+function formatExpiry(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const diffHours = Math.round((d.getTime() - Date.now()) / 3600000);
+  if (diffHours <= 0) return "Expired";
+  if (diffHours < 24) return `${diffHours}h left`;
+  return `${Math.ceil(diffHours / 24)}d left`;
+}
+
+async function loadMissions(silent = false) {
+  const tbody = document.getElementById("missions-rows");
+  try {
+    const res = await fetch("/api/missions");
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (!silent) {
+        tbody.innerHTML = `<tr><td colspan="5" class="muted">Failed to load missions: ${escapeHtml(data.detail || `HTTP ${res.status}`)}</td></tr>`;
+      }
+      return;
+    }
+    allMissions = data.missions || [];
+    allAlerts = data.alerts || [];
+    renderNotificationChannels(data.notification_channels);
+    checkAndFireNewBrowserAlerts(allAlerts);
+    const s = data.summary || {};
+    document.getElementById("kpi-m-active").textContent = String(s.active || 0);
+    const matched = Number(s.match_found || 0) + Number(s.completed || 0);
+    document.getElementById("kpi-m-matched").textContent = String(matched);
+    document.getElementById("kpi-m-matched-sub").textContent = `${s.completed || 0} provisioned · ${s.match_found || 0} proposed`;
+    document.getElementById("kpi-m-attempts").textContent = String(s.total_attempts || 0);
+    const unread = Number(data.unread_alerts_count || 0);
+    document.getElementById("kpi-m-alerts").textContent = String(unread);
+
+    const pill = document.getElementById("tab-missions-pill");
+    const badgeNum = unread > 0 ? unread : Number(s.active || 0);
+    if (badgeNum > 0) {
+      pill.textContent = unread > 0 ? `${unread} new` : String(badgeNum);
+      pill.classList.remove("hidden");
+    } else {
+      pill.classList.add("hidden");
+    }
+
+    renderMissionsTable();
+    renderAlertsList();
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">Could not reach backend: ${escapeHtml(err.message || err)}</td></tr>`;
+  }
+}
+
+function renderMissionsTable() {
+  const tbody = document.getElementById("missions-rows");
+  tbody.innerHTML = "";
+  if (!allMissions.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">No background missions yet. Use the form above or ask Claude: "Hunt for 8x H100 in Europe in the background for 7 days and email me when found."</td></tr>`;
+    return;
+  }
+  allMissions.forEach(m => {
+    const tr = document.createElement("tr");
+    const st = String(m.status || "ACTIVE").toUpperCase();
+    const statusLabels = {
+      ACTIVE: "Hunting...",
+      MATCH_FOUND: "Capacity Found!",
+      PROVISIONING: "Provisioning...",
+      COMPLETED: "Secured!",
+      PAUSED: "Paused",
+      EXPIRED: "Expired",
+      CANCELLED: "Stopped",
+      FAILED: "Failed",
+    };
+    const stLabel = statusLabels[st] || st;
+    const badgeCls = st === "COMPLETED" ? "badge-green"
+      : (st === "MATCH_FOUND" ? "badge-green"
+      : (st === "ACTIVE" || st === "PROVISIONING" ? "badge-blue"
+      : (st === "FAILED" ? "badge-red"
+      : (st === "PAUSED" ? "badge-amber" : "badge-neutral"))));
+    const modeLabel = m.action_mode === "AUTO_PROVISION"
+      ? `Auto-Reserve (cap $${escapeHtml(m.max_hourly_usd)}/hr)`
+      : (m.action_mode === "NOTIFY_ONLY" ? "Notify Only ($0)" : "Ask Me First ($0)");
+    const zonesTxt = (m.preferred_zones && m.preferred_zones.length)
+      ? `<br><span class="muted" style="font-size:11px;">Zones: ${escapeHtml(m.preferred_zones.join(", "))}</span>`
+      : "";
+    const linkedHtml = m.linked_request_id
+      ? `<br><a href="#" class="inline-link" onclick="event.preventDefault(); switchTab('approvals', document.getElementById('tab-btn-approvals'));">Review in Tab 1 (Proposals &amp; Approvals) →</a>`
+      : "";
+
+    tr.innerHTML = `
+      <td>
+        <strong>${escapeHtml(m.gpu_count)}x ${escapeHtml(m.gpu_type)}</strong>
+        <br><span class="muted" style="font-size:11px;">${escapeHtml(m.geo_constraint || "GLOBAL")} · ${escapeHtml(m.consumption_model || "ANY")} · ${escapeHtml(m.resource_kind || "VM_INSTANCE")}</span>
+        ${zonesTxt}
+      </td>
+      <td>
+        <span style="font-size:12px;">${modeLabel}</span>
+      </td>
+      <td>
+        <strong>${escapeHtml(m.attempt_count || 0)}</strong> check(s)
+        <br><span class="muted" style="font-size:11px;">Every ${escapeHtml(Math.round((m.poll_interval_seconds || 300) / 60))}m · ${escapeHtml(formatExpiry(m.expires_at))}</span>
+      </td>
+      <td>
+        <span class="badge ${badgeCls}">${escapeHtml(stLabel)}</span>
+        ${m.unread_alert ? '<span class="badge badge-amber">New Alert</span>' : ""}
+        <div class="muted" style="font-size:11.5px; margin-top:4px;">${escapeHtml(m.last_summary || "")}</div>
+        <div class="muted" style="font-size:10.5px;">Last checked: ${escapeHtml(formatTimestamp(m.last_checked_at))}</div>
+        ${linkedHtml}
+      </td>
+      <td><div class="actions-cell"></div></td>
+    `;
+
+    const actions = tr.querySelector(".actions-cell");
+    if (st === "ACTIVE") {
+      const btnNow = document.createElement("button");
+      btnNow.type = "button";
+      btnNow.className = "btn btn-sm btn-secondary";
+      btnNow.textContent = "Check Now";
+      btnNow.addEventListener("click", () => runMissionNow(m.mission_id, btnNow));
+      actions.appendChild(btnNow);
+
+      const btnPause = document.createElement("button");
+      btnPause.type = "button";
+      btnPause.className = "btn btn-sm btn-secondary";
+      btnPause.textContent = "Pause";
+      btnPause.addEventListener("click", () => missionAction(m.mission_id, "PAUSE"));
+      actions.appendChild(btnPause);
+    }
+    if (st === "PAUSED" || st === "MATCH_FOUND" || st === "FAILED") {
+      const btnResume = document.createElement("button");
+      btnResume.type = "button";
+      btnResume.className = "btn btn-sm btn-green";
+      btnResume.textContent = "Resume";
+      btnResume.addEventListener("click", () => missionAction(m.mission_id, "RESUME"));
+      actions.appendChild(btnResume);
+    }
+    if (st === "ACTIVE" || st === "PAUSED" || st === "MATCH_FOUND") {
+      const btnCancel = document.createElement("button");
+      btnCancel.type = "button";
+      btnCancel.className = "btn btn-sm btn-secondary";
+      btnCancel.textContent = "Cancel";
+      btnCancel.addEventListener("click", () => missionAction(m.mission_id, "CANCEL"));
+      actions.appendChild(btnCancel);
+    }
+
+    const btnEvents = document.createElement("button");
+    btnEvents.type = "button";
+    btnEvents.className = "btn btn-sm btn-secondary";
+    btnEvents.textContent = expandedMissionIds.has(m.mission_id) ? "Hide Log" : "Timeline";
+    btnEvents.addEventListener("click", () => toggleMissionEvents(m.mission_id));
+    actions.appendChild(btnEvents);
+
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "btn btn-sm btn-danger";
+    btnDel.textContent = "Delete";
+    btnDel.addEventListener("click", () => deleteMission(m.mission_id));
+    actions.appendChild(btnDel);
+
+    tbody.appendChild(tr);
+
+    if (expandedMissionIds.has(m.mission_id)) {
+      const detailTr = document.createElement("tr");
+      detailTr.className = "details-row";
+      const evs = missionEventsCache[m.mission_id];
+      const evHtml = !evs
+        ? `<div class="muted" style="font-size:12px;">Loading event timeline...</div>`
+        : (evs.length
+            ? `<ul class="timeline">${evs.map(e => `<li><strong>${escapeHtml(e.event_type)}</strong> · <span class="muted">${escapeHtml(formatTimestamp(e.timestamp))}</span><br><span class="muted">${escapeHtml(e.summary)}</span></li>`).join("")}</ul>`
+            : `<div class="muted" style="font-size:12px;">No events logged yet.</div>`);
+      detailTr.innerHTML = `
+        <td colspan="5">
+          <div style="font-size:12px;">
+            <strong>Mission ID:</strong> <span class="mono">${escapeHtml(m.mission_id)}</span> ·
+            <strong>Project:</strong> <span class="mono">${escapeHtml(m.project_id)}</span> ·
+            <strong>Expires:</strong> ${escapeHtml(formatTimestamp(m.expires_at))}
+          </div>
+          <div style="margin-top:8px;"><strong>Audit Timeline</strong>${evHtml}</div>
+        </td>
+      `;
+      tbody.appendChild(detailTr);
+    }
+  });
+}
+
+function renderAlertsList() {
+  const el = document.getElementById("alerts-list");
+  el.innerHTML = "";
+  if (!allAlerts.length) {
+    el.textContent = "No bot notifications yet. Connect Google Chat above and click 'Save & Test Bot' to test it!";
+    return;
+  }
+  allAlerts.forEach(a => {
+    const card = document.createElement("div");
+    card.className = "hunt-card";
+    const st = String(a.status || "LOGGED_ONLY").toUpperCase();
+    const stCls = st === "SENT" ? "badge-green" : (st === "FAILED" ? "badge-red" : "badge-amber");
+    const chLabel = a.channel === "slack" ? "Slack Bot" : (a.channel === "google_chat" ? "Google Chat Bot" : "Email");
+    const chCls = (a.channel === "slack" || a.channel === "google_chat") ? "badge-blue" : "badge-neutral";
+    card.innerHTML = `
+      <div style="flex:1 1 360px;">
+        <div>
+          <span class="badge ${chCls}">${escapeHtml(chLabel)}</span>
+          <span class="badge ${stCls}">${escapeHtml(st)}</span>
+          <span class="badge badge-neutral">${escapeHtml(a.event_type || "ALERT")}</span>
+          ${!a.read ? '<span class="badge badge-blue">Unread</span>' : ""}
+          <strong style="margin-left:4px;">${escapeHtml(a.subject || "(no subject)")}</strong>
+        </div>
+        <div class="muted" style="font-size:11.5px; margin-top:4px;">
+          Destination: <span class="mono">${escapeHtml(a.to_email)}</span> · ${escapeHtml(formatTimestamp(a.created_at))}
+        </div>
+        ${a.error ? `<div style="color:var(--red); font-size:11.5px; margin-top:3px;">Error: ${escapeHtml(a.error)}</div>` : ""}
+        <pre style="margin-top:6px; max-height:140px;">${escapeHtml(a.body_text || "")}</pre>
+      </div>
+    `;
+    el.appendChild(card);
+  });
+}
+
+async function startBackgroundMission() {
+  const btn = document.getElementById("btn-start-mission");
+  const actionMode = document.getElementById("m-action-mode").value;
+  const maxHourlyRaw = document.getElementById("m-max-hourly").value.trim();
+  const maxHourly = maxHourlyRaw ? parseFloat(maxHourlyRaw) : null;
+
+  if (actionMode === "AUTO_PROVISION") {
+    if (!maxHourly || maxHourly <= 0) {
+      showMissionFormStatus("AUTO_PROVISION requires a positive Max Hourly Budget Cap (USD/hr).", true);
+      return;
+    }
+    if (!confirm(`Confirm AUTO_PROVISION?\n\nAs soon as matching capacity appears, the background agent will automatically create a billable GCP resource up to $${maxHourly.toFixed(2)}/hr and email you.`)) {
+      return;
+    }
+  }
+
+  btn.disabled = true;
+  btn.textContent = "Starting & Running Initial Probe...";
+  showMissionFormStatus("");
+  try {
+    const zonesRaw = document.getElementById("m-zones").value.trim();
+    const preferredZones = zonesRaw ? zonesRaw.split(",").map(z => z.trim()).filter(Boolean) : [];
+    const payload = {
+      project_id: document.getElementById("f-project").value.trim(),
+      gpu_type: document.getElementById("m-gpu").value,
+      gpu_count: parseInt(document.getElementById("m-count").value, 10) || 1,
+      consumption_model: document.getElementById("m-model").value,
+      geo_constraint: document.getElementById("m-geo").value,
+      preferred_zones: preferredZones,
+      allow_fallback: document.getElementById("m-fallback").checked,
+      action_mode: actionMode,
+      resource_kind: document.getElementById("m-kind").value,
+      max_hourly_usd: maxHourly,
+      min_spot_obtainability: parseFloat(document.getElementById("m-min-spot").value),
+      duration_days: parseInt(document.getElementById("m-duration").value, 10) || 7,
+      poll_interval_minutes: parseInt(document.getElementById("m-interval").value, 10) || 5,
+      check_calendar_mode: document.getElementById("m-calendar").checked,
+      notify_email: document.getElementById("m-notify-email").value.trim(),
+      confirm_auto_provision: actionMode === "AUTO_PROVISION",
+    };
+    const res = await fetch("/api/missions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showMissionFormStatus(data.detail || `Failed to start mission (HTTP ${res.status})`, true);
+      return;
+    }
+    const m = data.result && data.result.mission;
+    showMissionFormStatus(`Background hunt started (${m ? m.status : "ACTIVE"}): ${m ? m.last_summary : "Running in background."}`);
+    await loadMissions();
+    loadHistory();
+  } catch (err) {
+    showMissionFormStatus(`Error starting hunt: ${err.message || err}`, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Start Background Hunt";
+  }
+}
+
+async function missionAction(missionId, action) {
+  const res = await fetch(`/api/missions/${encodeURIComponent(missionId)}/action`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return alert(data.detail || "Action failed");
+  if (data.result && data.result.updated === false) {
+    alert(data.result.error || "Could not update mission.");
+  }
+  loadMissions();
+}
+
+async function runMissionNow(missionId, btnEl) {
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Checking...";
+  }
+  try {
+    const res = await fetch(`/api/missions/${encodeURIComponent(missionId)}/run-now`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return alert(data.detail || "Check failed");
+    delete missionEventsCache[missionId];
+    await loadMissions();
+    loadHistory();
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Check Now";
+    }
+  }
+}
+
+async function deleteMission(missionId) {
+  if (!confirm("Delete this background hunt mission record from Firestore?")) return;
+  const res = await fetch(`/api/missions/${encodeURIComponent(missionId)}`, { method: "DELETE" });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return alert(data.detail || "Delete failed");
+  expandedMissionIds.delete(missionId);
+  loadMissions();
+}
+
+async function toggleMissionEvents(missionId) {
+  if (expandedMissionIds.has(missionId)) {
+    expandedMissionIds.delete(missionId);
+    renderMissionsTable();
+    return;
+  }
+  expandedMissionIds.add(missionId);
+  renderMissionsTable();
+  try {
+    const res = await fetch(`/api/missions/${encodeURIComponent(missionId)}`);
+    const data = await res.json().catch(() => ({}));
+    missionEventsCache[missionId] = (data.result && data.result.events) || [];
+    renderMissionsTable();
+  } catch (_) {}
+}
+
+async function markAllAlertsRead() {
+  await fetch("/api/alerts/mark-read", { method: "POST" });
+  loadMissions();
+}
+
+async function sendTestEmail() {
+  const btn = document.getElementById("btn-test-email");
+  btn.disabled = true;
+  btn.textContent = "Sending...";
+  try {
+    const toEmail = document.getElementById("m-notify-email").value.trim();
+    const res = await fetch("/api/alerts/test-email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to_email: toEmail }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return alert(data.detail || "Test email failed");
+    const r = data.result || {};
+    if (r.status === "SENT") {
+      alert(`Test email sent via ${r.provider}! Check your inbox.`);
+    } else if (r.status === "LOGGED_ONLY") {
+      alert("Test email logged in Firestore Outbox (no SMTP/Resend/SendGrid provider configured yet). See Email Alerts below.");
+    } else {
+      alert(`Email delivery failed: ${r.error || "Unknown error"}`);
+    }
+    loadMissions();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Send Test Email";
+  }
+}
+
 (async function initDashboard() {
   try {
     const res = await fetch("/api/me");
     const data = await res.json();
     authModeGlobal = data.auth_mode || "iam";
     document.getElementById("user-badge").textContent = `User: ${data.email}`;
+    if (data.email && document.getElementById("m-notify-email")) {
+      document.getElementById("m-notify-email").value = data.email;
+    }
     liveProvisioningEnabled = Boolean(data.live_provisioning_enabled);
     const modeBadge = document.getElementById("mode-badge");
     modeBadge.textContent = liveProvisioningEnabled ? "Live Provisioning" : "Read-Only";
@@ -1572,6 +2532,9 @@ async function removeAllowedUser(email, btnEl) {
     }
   } catch (_) {}
   loadHistory();
+  updateBrowserNotifUi();
+  loadMissions();
+  startMissionAutoPolling();
 })();
 </script>
 </body>
