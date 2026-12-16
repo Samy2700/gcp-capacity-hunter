@@ -144,3 +144,60 @@ variable "default_user_email" {
   type        = string
   default     = ""
 }
+
+variable "enable_background_scheduler" {
+  description = "Deploy a GCP Cloud Scheduler job + dedicated IAM service account to run autonomous background GPU hunts every 5 minutes."
+  type        = bool
+  default     = true
+}
+
+variable "background_tick_schedule" {
+  description = "Cron schedule for the Cloud Scheduler background hunt tick (default: every 5 minutes)."
+  type        = string
+  default     = "*/5 * * * *"
+}
+
+variable "smtp_host" {
+  description = "Optional SMTP server hostname for live email notifications (e.g., smtp.gmail.com)."
+  type        = string
+  default     = ""
+}
+
+variable "smtp_port" {
+  description = "Optional SMTP server port (default: 587 for STARTTLS)."
+  type        = number
+  default     = 587
+}
+
+variable "smtp_username" {
+  description = "Optional SMTP login username."
+  type        = string
+  default     = ""
+}
+
+variable "smtp_password" {
+  description = "Optional SMTP password or Gmail App Password (stored in Secret Manager when use_secret_manager=true)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "email_from" {
+  description = "Optional From email address for outgoing Capacity Hunter email alerts."
+  type        = string
+  default     = ""
+}
+
+variable "resend_api_key" {
+  description = "Optional Resend API key for HTTPS email delivery (stored in Secret Manager when use_secret_manager=true)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "sendgrid_api_key" {
+  description = "Optional SendGrid API key for HTTPS email delivery (stored in Secret Manager when use_secret_manager=true)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}

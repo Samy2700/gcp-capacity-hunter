@@ -11,6 +11,15 @@ USERS_ARG=""
 PROJECT_ARG=""
 REGION_ARG=""
 LIVE_ARG=""
+SMTP_HOST_ARG=""
+SMTP_PORT_ARG="587"
+SMTP_USER_ARG=""
+SMTP_PASSWORD_ARG=""
+EMAIL_FROM_ARG=""
+RESEND_API_KEY_ARG=""
+SENDGRID_API_KEY_ARG=""
+EMAIL_SETUP="false"
+AUTO_APPROVE="false"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -86,6 +95,70 @@ while [[ $# -gt 0 ]]; do
       STEP_BY_STEP="true"
       shift
       ;;
+    --yes|-y)
+      AUTO_APPROVE="true"
+      shift
+      ;;
+    --email-setup)
+      EMAIL_SETUP="true"
+      shift
+      ;;
+    --smtp-host)
+      SMTP_HOST_ARG="$2"
+      shift 2
+      ;;
+    --smtp-host=*)
+      SMTP_HOST_ARG="${1#*=}"
+      shift
+      ;;
+    --smtp-port)
+      SMTP_PORT_ARG="$2"
+      shift 2
+      ;;
+    --smtp-port=*)
+      SMTP_PORT_ARG="${1#*=}"
+      shift
+      ;;
+    --smtp-user)
+      SMTP_USER_ARG="$2"
+      shift 2
+      ;;
+    --smtp-user=*)
+      SMTP_USER_ARG="${1#*=}"
+      shift
+      ;;
+    --smtp-password)
+      SMTP_PASSWORD_ARG="$2"
+      shift 2
+      ;;
+    --smtp-password=*)
+      SMTP_PASSWORD_ARG="${1#*=}"
+      shift
+      ;;
+    --email-from)
+      EMAIL_FROM_ARG="$2"
+      shift 2
+      ;;
+    --email-from=*)
+      EMAIL_FROM_ARG="${1#*=}"
+      shift
+      ;;
+    --resend-api-key)
+      RESEND_API_KEY_ARG="$2"
+      shift 2
+      ;;
+    --resend-api-key=*)
+      RESEND_API_KEY_ARG="${1#*=}"
+      shift
+      ;;
+    --sendgrid-api-key)
+      SENDGRID_API_KEY_ARG="$2"
+      shift 2
+      ;;
+    --sendgrid-api-key=*)
+      SENDGRID_API_KEY_ARG="${1#*=}"
+      shift
+      ;;
     -h|--help)
       cat <<'EOF'
 Usage: ./deploy.sh [options]
@@ -107,7 +180,16 @@ Optional flags:
   --web-ui-approval-only  Lock live spend approvals to Web Dashboard clicks only (disables chat approval)
   --iam                   Deploy Strict Private IAM only (zero public HTTPS endpoint)
   --direct                Deploy Direct Cloud Run OAuth 2.1 (skip API Gateway)
+  --email-setup           Interactive setup for live email alerts (SMTP / Resend / SendGrid)
+  --smtp-host HOST        SMTP hostname for email alerts (e.g., smtp.gmail.com)
+  --smtp-port PORT        SMTP port (default: 587)
+  --smtp-user USER        SMTP username
+  --smtp-password PASS    SMTP password / App Password (stored in Secret Manager)
+  --email-from ADDR       Sender From email address
+  --resend-api-key KEY    Resend API key for HTTPS email alerts (stored in Secret Manager)
+  --sendgrid-api-key KEY  SendGrid API key for HTTPS email alerts (stored in Secret Manager)
   --step-by-step          Pause for manual 'yes' confirmation on every Terraform & Cloud Build step
+  --yes, -y               Auto-approve the Pre-Flight Consent Gate (for non-interactive automation)
   -h, --help              Show this help message
 EOF
       exit 0
@@ -120,8 +202,8 @@ EOF
 done
 
 echo "========================================================"
-echo "  Capacity Hunter v1.0 — GCP Installer"
-echo "  100% inside your GCP project. Zero external data flow."
+echo "  Capacity Hunter v2.0 — GCP Installer"
+echo "  Autonomous 7-Day Background GPU Hunter + MCP Server."
 echo "========================================================"
 echo ""
 
@@ -552,6 +634,18 @@ else:
     print(f"  Authorized User(s):    {allowed}")
     print(f"  Secret Storage:        {secret_storage}")
     print(f"  Live Provisioning:     {live_prov} (chat approval: {chat_approval})")
+    sched_sa = envs.get("TRUSTED_SCHEDULER_SA_EMAIL", "").strip()
+    if sched_sa:
+        print(f"  Background Agent:      ENABLED (Cloud Scheduler -> /internal/worker/tick every 5m)")
+    smtp_h = envs.get("SMTP_HOST", "").strip()
+    if "RESEND_API_KEY" in secret_backed or envs.get("RESEND_API_KEY"):
+        print("  Email Alerts:          Resend HTTPS API")
+    elif "SENDGRID_API_KEY" in secret_backed or envs.get("SENDGRID_API_KEY"):
+        print("  Email Alerts:          SendGrid HTTPS API")
+    elif smtp_h:
+        print(f"  Email Alerts:          SMTP ({smtp_h}:{envs.get('SMTP_PORT', '587')})")
+    else:
+        print("  Email Alerts:          Firestore Inbox (run ./deploy.sh --email-setup to add SMTP/Resend/SendGrid)")
     if oidc_client:
         print(f"  Identity Verification: Corporate OIDC SSO ({oidc_issuer})")
         print(f"  OIDC Redirect URI:     {base_url}/oauth/idp/callback")
@@ -678,39 +772,71 @@ PASSCODE_STATUS_NOTE=""
 if [[ "${ACCESS_MODE}" != "iam" ]]; then
   if [[ "${USE_SSO}" == "true" ]]; then
     IDENTITY_MODE="oidc"
-    echo ""
-    echo "Configuring Corporate OIDC SSO (--sso):"
-    read -rp "   OIDC Issuer URL [https://accounts.google.com]: " INPUT_ISSUER
-    OIDC_ISSUER_URL="${INPUT_ISSUER:-https://accounts.google.com}"
-
-    read -rp "   OIDC OAuth Client ID: " OIDC_CLIENT_ID
-    if [[ -z "${OIDC_CLIENT_ID}" ]]; then
-      echo "Error: OIDC OAuth Client ID is required for --sso mode."
-      exit 1
-    fi
-
-    read -rsp "   OIDC OAuth Client Secret: " OIDC_CLIENT_SECRET
-    echo ""
-    if [[ -z "${OIDC_CLIENT_SECRET}" ]]; then
-      echo "Error: OIDC OAuth Client Secret is required for --sso mode."
-      exit 1
-    fi
-
-    USER_DOMAIN="${USER_EMAIL#*@}"
-    DEFAULT_DOMAIN=""
-    if [[ "${USER_DOMAIN}" != "gmail.com" && "${USER_DOMAIN}" != "googlemail.com" && "${USER_DOMAIN}" != "${USER_EMAIL}" ]]; then
-      DEFAULT_DOMAIN="${USER_DOMAIN}"
-    fi
-    read -rp "   Allowed Corporate Domain(s), comma-separated [${DEFAULT_DOMAIN}]: " INPUT_DOMAINS
-    RAW_DOMAINS="${INPUT_DOMAINS:-$DEFAULT_DOMAIN}"
-    if [[ -n "${RAW_DOMAINS}" ]]; then
-      OIDC_ALLOWED_DOMAINS_DISPLAY="${RAW_DOMAINS}"
-      OIDC_ALLOWED_DOMAINS_HCL="$(python3 - "$RAW_DOMAINS" <<'PY'
+    EXISTING_OIDC_SECRET="$(read_secret_value "${PROJECT_ID}" "capacity-hunter-oidc-client-secret")"
+    EXISTING_OIDC_ENVS="$(python3 - "$(gcloud run services describe gpu-hunter-web-mcp --project="${PROJECT_ID}" --region="${REGION}" --format="json" --quiet 2>/dev/null || true)" <<'PY'
+import json, sys
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(0)
+try:
+    cr = json.loads(raw)
+except Exception:
+    sys.exit(0)
+containers = (((cr.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or [{}]
+envs = {e.get("name"): e.get("value", "") for e in (containers[0].get("env") or []) if e.get("name")}
+cid = envs.get("OIDC_CLIENT_ID", "").strip()
+if cid:
+    print(f"{envs.get('OIDC_ISSUER_URL', 'https://accounts.google.com')}\t{cid}\t{envs.get('OIDC_ALLOWED_DOMAINS', '')}")
+PY
+)"
+    if [[ "${AUTO_APPROVE}" == "true" && -n "${EXISTING_OIDC_ENVS}" && -n "${EXISTING_OIDC_SECRET}" ]]; then
+      IFS=$'\t' read -r OIDC_ISSUER_URL OIDC_CLIENT_ID RAW_DOMAINS <<<"${EXISTING_OIDC_ENVS}"
+      OIDC_CLIENT_SECRET="${EXISTING_OIDC_SECRET}"
+      if [[ -n "${RAW_DOMAINS}" ]]; then
+        OIDC_ALLOWED_DOMAINS_DISPLAY="${RAW_DOMAINS}"
+        OIDC_ALLOWED_DOMAINS_HCL="$(python3 - "$RAW_DOMAINS" <<'PY'
 import json, sys
 items = [d.strip().lower().lstrip("@") for d in sys.argv[1].split(",") if d.strip()]
 print(json.dumps(items))
 PY
 )"
+      fi
+      echo "   -> Preserved existing Corporate OIDC SSO configuration from Cloud Run & Secret Manager"
+    else
+      echo ""
+      echo "Configuring Corporate OIDC SSO (--sso):"
+      read -rp "   OIDC Issuer URL [https://accounts.google.com]: " INPUT_ISSUER
+      OIDC_ISSUER_URL="${INPUT_ISSUER:-https://accounts.google.com}"
+
+      read -rp "   OIDC OAuth Client ID: " OIDC_CLIENT_ID
+      if [[ -z "${OIDC_CLIENT_ID}" ]]; then
+        echo "Error: OIDC OAuth Client ID is required for --sso mode."
+        exit 1
+      fi
+
+      read -rsp "   OIDC OAuth Client Secret: " OIDC_CLIENT_SECRET
+      echo ""
+      if [[ -z "${OIDC_CLIENT_SECRET}" ]]; then
+        echo "Error: OIDC OAuth Client Secret is required for --sso mode."
+        exit 1
+      fi
+
+      USER_DOMAIN="${USER_EMAIL#*@}"
+      DEFAULT_DOMAIN=""
+      if [[ "${USER_DOMAIN}" != "gmail.com" && "${USER_DOMAIN}" != "googlemail.com" && "${USER_DOMAIN}" != "${USER_EMAIL}" ]]; then
+        DEFAULT_DOMAIN="${USER_DOMAIN}"
+      fi
+      read -rp "   Allowed Corporate Domain(s), comma-separated [${DEFAULT_DOMAIN}]: " INPUT_DOMAINS
+      RAW_DOMAINS="${INPUT_DOMAINS:-$DEFAULT_DOMAIN}"
+      if [[ -n "${RAW_DOMAINS}" ]]; then
+        OIDC_ALLOWED_DOMAINS_DISPLAY="${RAW_DOMAINS}"
+        OIDC_ALLOWED_DOMAINS_HCL="$(python3 - "$RAW_DOMAINS" <<'PY'
+import json, sys
+items = [d.strip().lower().lstrip("@") for d in sys.argv[1].split(",") if d.strip()]
+print(json.dumps(items))
+PY
+)"
+      fi
     fi
     OAUTH_SESSION_SECRET="$(read_secret_value "${PROJECT_ID}" "capacity-hunter-session-secret")"
     if [[ -z "${OAUTH_SESSION_SECRET}" || "${OAUTH_SESSION_SECRET}" == "__AUTO__" ]]; then
@@ -770,6 +896,66 @@ else
   echo "   -> Auth: STRICT PRIVATE IAM (--iam: Cloud Run private; access via connect_claude.sh or gcloud proxy)"
 fi
 
+if [[ "${EMAIL_SETUP}" == "true" ]]; then
+  echo ""
+  echo "Configuring Live Email Notifications (--email-setup):"
+  echo "  1) SMTP (Gmail App Password / Workspace Relay / SendGrid SMTP)"
+  echo "  2) Resend HTTPS API"
+  echo "  3) SendGrid HTTPS API"
+  read -rp "  Select email provider [1]: " EMAIL_CHOICE
+  EMAIL_CHOICE="${EMAIL_CHOICE:-1}"
+  if [[ "${EMAIL_CHOICE}" == "2" ]]; then
+    read -rsp "  Resend API Key: " RESEND_API_KEY_ARG
+    echo ""
+    read -rp "  From Email Address (e.g. alerts@yourdomain.com) []: " EMAIL_FROM_ARG
+  elif [[ "${EMAIL_CHOICE}" == "3" ]]; then
+    read -rsp "  SendGrid API Key: " SENDGRID_API_KEY_ARG
+    echo ""
+    read -rp "  From Email Address (verified sender): " EMAIL_FROM_ARG
+  else
+    read -rp "  SMTP Host [smtp.gmail.com]: " INPUT_SMTP_HOST
+    SMTP_HOST_ARG="${INPUT_SMTP_HOST:-smtp.gmail.com}"
+    read -rp "  SMTP Port [587]: " INPUT_SMTP_PORT
+    SMTP_PORT_ARG="${INPUT_SMTP_PORT:-587}"
+    read -rp "  SMTP Username [${USER_EMAIL}]: " INPUT_SMTP_USER
+    SMTP_USER_ARG="${INPUT_SMTP_USER:-$USER_EMAIL}"
+    read -rsp "  SMTP Password / App Password: " SMTP_PASSWORD_ARG
+    echo ""
+    read -rp "  From Email Address [${SMTP_USER_ARG}]: " INPUT_EMAIL_FROM
+    EMAIL_FROM_ARG="${INPUT_EMAIL_FROM:-$SMTP_USER_ARG}"
+  fi
+fi
+
+# Preserve any previously configured email settings on re-deploy when not explicitly overridden
+if [[ -z "${SMTP_HOST_ARG}" && -z "${RESEND_API_KEY_ARG}" && -z "${SENDGRID_API_KEY_ARG}" ]]; then
+  EXISTING_SM_SMTP="$(read_secret_value "${PROJECT_ID}" "capacity-hunter-smtp-password")"
+  EXISTING_SM_RESEND="$(read_secret_value "${PROJECT_ID}" "capacity-hunter-resend-api-key")"
+  EXISTING_SM_SENDGRID="$(read_secret_value "${PROJECT_ID}" "capacity-hunter-sendgrid-api-key")"
+  if [[ -n "${EXISTING_SM_SMTP}" || -n "${EXISTING_SM_RESEND}" || -n "${EXISTING_SM_SENDGRID}" ]]; then
+    EXISTING_EMAIL_ENVS="$(python3 - "$(gcloud run services describe gpu-hunter-web-mcp --project="${PROJECT_ID}" --region="${REGION}" --format="json" --quiet 2>/dev/null || true)" <<'PY'
+import json, sys
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(0)
+try:
+    cr = json.loads(raw)
+except Exception:
+    sys.exit(0)
+containers = (((cr.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or [{}]
+envs = {e.get("name"): e.get("value", "") for e in (containers[0].get("env") or []) if e.get("name")}
+print(f"{envs.get('SMTP_HOST', '')}\t{envs.get('SMTP_PORT', '587')}\t{envs.get('SMTP_USERNAME', '')}\t{envs.get('EMAIL_FROM', '')}")
+PY
+)"
+    if [[ -n "${EXISTING_EMAIL_ENVS}" ]]; then
+      IFS=$'\t' read -r SMTP_HOST_ARG SMTP_PORT_ARG SMTP_USER_ARG EMAIL_FROM_ARG <<<"${EXISTING_EMAIL_ENVS}"
+      SMTP_PORT_ARG="${SMTP_PORT_ARG:-587}"
+    fi
+    SMTP_PASSWORD_ARG="${EXISTING_SM_SMTP}"
+    RESEND_API_KEY_ARG="${EXISTING_SM_RESEND}"
+    SENDGRID_API_KEY_ARG="${EXISTING_SM_SENDGRID}"
+  fi
+fi
+
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/gpu-hunter/gpu-hunter-web-mcp:latest"
 
 SA_ROLES_LIST="roles/compute.viewer, roles/logging.viewer, roles/datastore.user"
@@ -779,8 +965,8 @@ else
   SA_ROLES_DESC="${SA_ROLES_LIST} (Strict Read-Only)"
 fi
 
-# Calculate exact API count: 2 bootstrap + 7 core + optional secretmanager + optional 3 API Gateway
-API_COUNT=9
+# Calculate exact API count: 2 bootstrap + 7 core + 1 cloudscheduler + optional secretmanager + optional 3 API Gateway
+API_COUNT=10
 if [[ "${ACCESS_MODE}" != "iam" ]]; then
   API_COUNT=$((API_COUNT + 1))
 fi
@@ -811,6 +997,7 @@ echo "    - run.googleapis.com                   (host Cloud Run Web UI & /mcp e
 echo "    - iam.googleapis.com                   (create least-privilege service account(s))"
 echo "    - artifactregistry.googleapis.com      (store project-owned container image)"
 echo "    - cloudbuild.googleapis.com            (remote container build fallback if local docker push fails)"
+echo "    - cloudscheduler.googleapis.com        (5-minute autonomous background GPU hunt & provisioning sync loop)"
 if [[ "${ACCESS_MODE}" != "iam" ]]; then
   echo "    - secretmanager.googleapis.com         (store OAuth secrets outside plaintext Cloud Run env vars)"
 fi
@@ -829,6 +1016,8 @@ if [[ "${ACCESS_MODE}" != "iam" ]]; then
   echo "    - Secret Manager Secrets:  capacity-hunter-* (per-secret roles/secretmanager.secretAccessor)"
 fi
 echo "    - Cloud Run v2 Service:    gpu-hunter-web-mcp"
+echo "    - Background Scheduler SA: gpu-hunter-scheduler-sa@${PROJECT_ID}.iam.gserviceaccount.com (private OIDC /internal/worker/tick)"
+echo "    - Cloud Scheduler Job:     capacity-hunter-tick (every 5 minutes)"
 if [[ "${ACCESS_MODE}" == "api_gateway" ]]; then
   echo "    - API Gateway Invoker SA:  gpu-hunter-apigw-sa@${PROJECT_ID}.iam.gserviceaccount.com (sole gateway roles/run.invoker)"
   echo "    - GCP API Gateway:         capacity-hunter-gw (strict OpenAPI path allowlist)"
@@ -844,10 +1033,14 @@ else
   echo "                     Tip: Pass --step-by-step if you want to review and type 'yes' on every Terraform diff."
 fi
 echo "========================================================"
-read -rp "Do you approve enabling these ${API_COUNT} APIs, building the container, and deploying these resources into '${PROJECT_ID}'? (y/N): " CONFIRM_DEPLOY
-if ! is_yes "$CONFIRM_DEPLOY"; then
-  echo "Aborted. No APIs were enabled and no resources were created."
-  exit 0
+if [[ "${AUTO_APPROVE}" == "true" ]]; then
+  echo "Auto-approved via --yes flag."
+else
+  read -rp "Do you approve enabling these ${API_COUNT} APIs, building the container, and deploying these resources into '${PROJECT_ID}'? (y/N): " CONFIRM_DEPLOY
+  if ! is_yes "$CONFIRM_DEPLOY"; then
+    echo "Aborted. No APIs were enabled and no resources were created."
+    exit 0
+  fi
 fi
 
 PUBLIC_BASE_URL=""
@@ -876,6 +1069,14 @@ build_tf_vars() {
     -var="oauth_passcode=${OAUTH_PASSCODE}"
     -var="default_user_email=${USER_EMAIL}"
     -var="authorized_members=${AUTHORIZED_MEMBERS_HCL}"
+    -var="enable_background_scheduler=true"
+    -var="smtp_host=${SMTP_HOST_ARG}"
+    -var="smtp_port=${SMTP_PORT_ARG}"
+    -var="smtp_username=${SMTP_USER_ARG}"
+    -var="smtp_password=${SMTP_PASSWORD_ARG}"
+    -var="email_from=${EMAIL_FROM_ARG}"
+    -var="resend_api_key=${RESEND_API_KEY_ARG}"
+    -var="sendgrid_api_key=${SENDGRID_API_KEY_ARG}"
   )
 }
 build_tf_vars
@@ -1099,6 +1300,12 @@ tf_import_if_missing \
   "google_service_account.gpu_hunter_sa" \
   "projects/${PROJECT_ID}/serviceAccounts/gpu-hunter-sa@${PROJECT_ID}.iam.gserviceaccount.com"
 tf_import_if_missing \
+  "google_service_account.scheduler_sa[0]" \
+  "projects/${PROJECT_ID}/serviceAccounts/gpu-hunter-scheduler-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+tf_import_if_missing \
+  "google_cloud_scheduler_job.background_hunter_tick[0]" \
+  "projects/${PROJECT_ID}/locations/${REGION}/jobs/capacity-hunter-tick"
+tf_import_if_missing \
   "google_cloud_run_v2_service.gpu_hunter" \
   "projects/${PROJECT_ID}/locations/${REGION}/services/gpu-hunter-web-mcp"
 if [[ "${ACCESS_MODE}" != "iam" ]]; then
@@ -1159,7 +1366,7 @@ popd >/dev/null
 
 echo ""
 echo "========================================================"
-echo "  Deployment Complete! (Capacity Hunter v1.0)"
+echo "  Deployment Complete! (Capacity Hunter v2.0)"
 echo "========================================================"
 if [[ "${ACCESS_MODE}" == "api_gateway" || "${ACCESS_MODE}" == "direct_oauth" ]]; then
   WEB_URL="${API_GATEWAY_URL:-$CLOUD_RUN_URL}"

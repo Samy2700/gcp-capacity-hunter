@@ -371,6 +371,15 @@ def test_mcp_rpc_over_both_paths_and_refresh_and_owner_enforcement(client: TestC
             "approve_gpu_request",
             "decline_gpu_request",
             "delete_gpu_request",
+            "start_background_hunt",
+            "list_background_hunts",
+            "get_background_hunt_details",
+            "update_background_hunt",
+            "run_background_hunt_now",
+            "list_my_alerts",
+            "send_test_email_alert",
+            "configure_slack_notifications",
+            "configure_google_chat_notifications",
         }
 
     # Verify server-side identity enforcement overrides spoofed owner_email

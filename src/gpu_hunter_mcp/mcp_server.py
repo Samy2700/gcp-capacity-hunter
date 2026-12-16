@@ -5,8 +5,21 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from gpu_hunter_mcp.auth_context import CURRENT_AUTH_EMAIL, CURRENT_CALL_SOURCE
-from gpu_hunter_mcp.firestore_store import FirestoreStore
+from gpu_hunter_mcp.background_worker import run_worker_tick, validate_mission_spec
+from gpu_hunter_mcp.firestore_store import FirestoreStore, summarize_missions
 from gpu_hunter_mcp.gcp_collector import run_calendar_mode_check, run_gpu_hunt
+from gpu_hunter_mcp.notifier import (
+    detect_and_validate_chat_webhook_url,
+    get_email_config_status,
+    get_notification_channels_status,
+    resolve_google_chat_webhook,
+    resolve_slack_webhook,
+    send_and_log_email,
+    send_and_log_google_chat,
+    send_and_log_slack,
+    validate_google_chat_webhook_url,
+    validate_slack_webhook_url,
+)
 from gpu_hunter_mcp.provisioner import (
     build_provisioning_proposal,
     delete_gcp_resource,
@@ -164,8 +177,27 @@ def propose_gpu_provisioning(
 def list_my_requests(owner_email: str = "", limit: int = 25) -> dict:
     """Lists GPU provisioning proposals and provisioned resources belonging strictly to the authenticated user."""
     resolved_owner = _effective_owner(owner_email)
-    reqs = get_firestore_store().list_requests(owner_email=resolved_owner, limit=limit)
-    return {"owner_email": resolved_owner, "count": len(reqs), "requests": reqs}
+    store = get_firestore_store()
+    reqs = store.list_requests(owner_email=resolved_owner, limit=limit)
+    out: dict = {"owner_email": resolved_owner, "count": len(reqs), "requests": reqs}
+    if hasattr(store, "list_missions"):
+        try:
+            missions = store.list_missions(owner_email=resolved_owner, limit=25)
+            unread = [
+                {
+                    "mission_id": m.get("mission_id"),
+                    "status": m.get("status"),
+                    "summary": m.get("unread_alert_summary") or m.get("last_summary"),
+                    "linked_request_id": m.get("linked_request_id"),
+                }
+                for m in missions
+                if m.get("unread_alert")
+            ]
+            if unread:
+                out["unread_background_alerts"] = unread
+        except Exception:
+            pass
+    return out
 
 
 @mcp.tool()
@@ -277,6 +309,434 @@ def delete_gpu_request(request_id: str, owner_email: str = "") -> dict:
     teardown = delete_gcp_resource(doc)
     store.delete_request(request_id, owner_email=resolved_owner)
     return {"request_id": request_id, "deleted": True, "gcp_teardown": teardown}
+
+
+@mcp.tool()
+def start_background_hunt(
+    gpu_type: str = "nvidia-h100-80gb",
+    gpu_count: int = 8,
+    consumption_model: Literal["ANY", "ON_DEMAND", "SPOT", "DWS_FLEX_START", "RESERVATION"] = "ANY",
+    geo_constraint: Literal["EU", "US", "APAC", "GLOBAL"] = "GLOBAL",
+    duration_days: int = 7,
+    poll_interval_minutes: int = 5,
+    action_mode: Literal["NOTIFY_ONLY", "NOTIFY_AND_PROPOSE", "AUTO_PROVISION"] = "NOTIFY_AND_PROPOSE",
+    resource_kind: Literal["VM_INSTANCE", "RESERVATION"] = "VM_INSTANCE",
+    provisioning_model: Optional[Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"]] = None,
+    max_hourly_usd: Optional[float] = None,
+    min_spot_obtainability: float = 0.4,
+    min_score: int = 40,
+    preferred_zones: Optional[list[str]] = None,
+    allow_fallback: bool = True,
+    gcs_bucket_region: Optional[str] = None,
+    check_calendar_mode: bool = True,
+    calendar_min_days: int = 1,
+    calendar_max_days: int = 7,
+    calendar_start_window_days: int = 30,
+    notify_email: str = "",
+    confirm_auto_provision: bool = False,
+    project_id: str = "",
+    owner_email: str = "",
+) -> dict:
+    """
+    Starts an autonomous background GPU hunting mission that runs continuously inside your GCP project
+    (via Cloud Scheduler + Firestore) for 1 to 30 days (default 7 days) until capacity is found or TTL expires.
+    Action modes:
+      - NOTIFY_AND_PROPOSE (default, $0 spend): creates a locked AWAITING_APPROVAL proposal and emails you.
+      - NOTIFY_ONLY ($0 spend): emails you when capacity meets your criteria.
+      - AUTO_PROVISION (opt-in, requires Live Provisioning + max_hourly_usd cap + explicit user confirmation):
+        immediately creates the VM/Reservation with automatic zone failover on stockout and emails you once secured.
+    Leave project_id and notify_email empty to use the deployed project and your authenticated email.
+    """
+    resolved_project = _resolve_project_id(project_id)
+    resolved_owner = _effective_owner(owner_email)
+    target_email = (notify_email or resolved_owner).strip().lower()
+    call_source = CURRENT_CALL_SOURCE.get()
+
+    validation = validate_mission_spec(
+        gpu_type=gpu_type,
+        gpu_count=gpu_count,
+        resource_kind=resource_kind,
+        provisioning_model=provisioning_model,
+        action_mode=action_mode,
+        max_hourly_usd=max_hourly_usd,
+        duration_days=duration_days,
+    )
+
+    # Extra confirmation gate when AI chat requests billable AUTO_PROVISION
+    if action_mode == "AUTO_PROVISION" and call_source != "web_ui" and not confirm_auto_provision:
+        shape = validation["shape"]
+        spec = validation["spec"]
+        return {
+            "started": False,
+            "confirmation_required": True,
+            "action_mode": "AUTO_PROVISION",
+            "gpu_type": gpu_type,
+            "gpu_display": spec.display_name,
+            "machine_type": shape.machine_type,
+            "vm_count": shape.vm_count,
+            "total_gpus": shape.total_gpus,
+            "max_hourly_usd": max_hourly_usd,
+            "est_ondemand_hourly_usd": validation["est_ondemand_hourly_usd"],
+            "est_spot_hourly_usd": validation["est_spot_hourly_usd"],
+            "duration_days": duration_days,
+            "notify_email": target_email,
+            "instruction": (
+                f"AUTO_PROVISION will automatically create a billable {resource_kind} "
+                f"({shape.vm_count}x {shape.machine_type} / {shape.total_gpus}x {spec.display_name}) "
+                f"up to ${float(max_hourly_usd):.2f}/hr as soon as capacity appears over the next {duration_days} day(s). "
+                "Ask the user to explicitly confirm this budget cap, then re-call start_background_hunt with confirm_auto_provision=True."
+            ),
+        }
+
+    poll_seconds = max(300, min(int(poll_interval_minutes) * 60, 86400))
+    clean_zones = [str(z).strip() for z in (preferred_zones or []) if str(z).strip()]
+    store = get_firestore_store()
+    mission = store.create_mission({
+        "owner_email": resolved_owner,
+        "project_id": resolved_project,
+        "gpu_type": gpu_type,
+        "gpu_count": gpu_count,
+        "consumption_model": consumption_model,
+        "geo_constraint": geo_constraint,
+        "preferred_zones": clean_zones,
+        "allow_fallback": allow_fallback,
+        "gcs_bucket_region": gcs_bucket_region,
+        "action_mode": action_mode,
+        "resource_kind": resource_kind,
+        "provisioning_model": provisioning_model,
+        "max_hourly_usd": max_hourly_usd,
+        "min_spot_obtainability": min_spot_obtainability,
+        "min_score": min_score,
+        "duration_days": duration_days,
+        "poll_interval_seconds": poll_seconds,
+        "check_calendar_mode": check_calendar_mode,
+        "calendar_min_days": calendar_min_days,
+        "calendar_max_days": calendar_max_days,
+        "calendar_start_window_days": calendar_start_window_days,
+        "notify_email": target_email,
+    })
+
+    # Run an immediate initial check so the user gets instant feedback on attempt #1
+    initial_check: dict | None = None
+    try:
+        initial_check = run_worker_tick(
+            store,
+            mission_id=mission["mission_id"],
+            owner_email=resolved_owner,
+            force=True,
+        )
+        refreshed = store.get_mission(mission["mission_id"], owner_email=resolved_owner)
+        if refreshed:
+            mission = refreshed
+    except Exception as exc:
+        initial_check = {"warning": f"Initial check deferred to Cloud Scheduler: {exc}"}
+
+    return {
+        "started": True,
+        "mission": mission,
+        "initial_check": initial_check,
+        "notification_channels": get_notification_channels_status(store, resolved_owner),
+        "email_delivery": get_email_config_status(),
+    }
+
+
+@mcp.tool()
+def list_background_hunts(
+    status: str = "",
+    owner_email: str = "",
+    limit: int = 25,
+) -> dict:
+    """Lists your background GPU hunting missions, attempt counts, best zones seen, and unread findings."""
+    resolved_owner = _effective_owner(owner_email)
+    store = get_firestore_store()
+    missions = store.list_missions(
+        owner_email=resolved_owner,
+        status=status.strip().upper() or None,
+        limit=limit,
+    )
+    return {
+        "owner_email": resolved_owner,
+        "summary": summarize_missions(missions),
+        "notification_channels": get_notification_channels_status(store, resolved_owner),
+        "email_delivery": get_email_config_status(),
+        "missions": missions,
+    }
+
+
+@mcp.tool()
+def get_background_hunt_details(mission_id: str, owner_email: str = "") -> dict:
+    """Returns full status, recent audit events, and email alerts for one background hunt mission."""
+    resolved_owner = _effective_owner(owner_email)
+    store = get_firestore_store()
+    mission = store.get_mission(mission_id=mission_id, owner_email=resolved_owner)
+    if not mission:
+        return {"found": False, "error": f"Mission '{mission_id}' not found."}
+    events = store.list_mission_events(mission_id=mission_id, owner_email=resolved_owner, limit=50)
+    notifications = store.list_notification_logs(owner_email=resolved_owner, mission_id=mission_id, limit=25)
+    linked_request = None
+    if mission.get("linked_request_id"):
+        try:
+            linked_request = store.get_request(mission["linked_request_id"], owner_email=resolved_owner)
+        except Exception:
+            linked_request = None
+    return {
+        "found": True,
+        "mission": mission,
+        "linked_request": linked_request,
+        "events": events,
+        "notifications": notifications,
+    }
+
+
+@mcp.tool()
+def update_background_hunt(
+    mission_id: str,
+    action: Literal["PAUSE", "RESUME", "CANCEL"],
+    owner_email: str = "",
+) -> dict:
+    """Pauses, resumes, or cancels one of your background GPU hunting missions."""
+    resolved_owner = _effective_owner(owner_email)
+    store = get_firestore_store()
+    mission = store.get_mission(mission_id=mission_id, owner_email=resolved_owner)
+    if not mission:
+        return {"updated": False, "error": f"Mission '{mission_id}' not found."}
+
+    current_status = str(mission.get("status") or "").upper()
+    act = action.upper()
+    if act == "PAUSE":
+        if current_status != "ACTIVE":
+            return {"updated": False, "error": f"Only ACTIVE missions can be paused (current: {current_status})."}
+        updated = store.update_mission(
+            mission_id,
+            {"status": "PAUSED", "lease_until": None, "lease_owner": None, "last_summary": "Paused by user."},
+        )
+        store.add_mission_event(
+            mission_id=mission_id,
+            owner_email=resolved_owner,
+            event_type="PAUSED",
+            summary="Mission paused by user.",
+        )
+        return {"updated": True, "mission": updated}
+
+    if act == "RESUME":
+        if current_status not in ("PAUSED", "MATCH_FOUND", "FAILED"):
+            return {
+                "updated": False,
+                "error": f"Only PAUSED, MATCH_FOUND, or FAILED missions can be resumed (current: {current_status}).",
+            }
+        from datetime import datetime, timezone
+        now_iso = datetime.now(timezone.utc).isoformat()
+        updated = store.update_mission(
+            mission_id,
+            {
+                "status": "ACTIVE",
+                "next_check_at": now_iso,
+                "lease_until": None,
+                "lease_owner": None,
+                "last_summary": "Resumed by user — queued for next check.",
+            },
+        )
+        store.add_mission_event(
+            mission_id=mission_id,
+            owner_email=resolved_owner,
+            event_type="RESUMED",
+            summary="Mission resumed by user.",
+        )
+        return {"updated": True, "mission": updated}
+
+    if act == "CANCEL":
+        if current_status in ("COMPLETED", "CANCELLED"):
+            return {"updated": False, "error": f"Mission is already {current_status}."}
+        updated = store.update_mission(
+            mission_id,
+            {"status": "CANCELLED", "lease_until": None, "lease_owner": None, "last_summary": "Cancelled by user."},
+        )
+        store.add_mission_event(
+            mission_id=mission_id,
+            owner_email=resolved_owner,
+            event_type="CANCELLED",
+            summary="Mission cancelled by user.",
+        )
+        return {"updated": True, "mission": updated}
+
+    return {"updated": False, "error": f"Unsupported action '{action}'."}
+
+
+@mcp.tool()
+def run_background_hunt_now(mission_id: str, owner_email: str = "") -> dict:
+    """Runs an immediate probe cycle right now for one of your ACTIVE background hunt missions."""
+    resolved_owner = _effective_owner(owner_email)
+    store = get_firestore_store()
+    result = run_worker_tick(store, mission_id=mission_id, owner_email=resolved_owner, force=True)
+    mission = store.get_mission(mission_id=mission_id, owner_email=resolved_owner)
+    return {"tick": result, "mission": mission}
+
+
+@mcp.tool()
+def list_my_alerts(
+    mission_id: str = "",
+    mark_read: bool = False,
+    owner_email: str = "",
+    limit: int = 25,
+) -> dict:
+    """Lists email alerts and findings generated by your background hunt missions."""
+    resolved_owner = _effective_owner(owner_email)
+    store = get_firestore_store()
+    logs = store.list_notification_logs(
+        owner_email=resolved_owner,
+        mission_id=mission_id.strip() or None,
+        limit=limit,
+    )
+    marked = 0
+    if mark_read:
+        marked = store.mark_notifications_read(resolved_owner, mission_id=mission_id.strip() or None)
+    return {
+        "owner_email": resolved_owner,
+        "count": len(logs),
+        "unread_count": sum(1 for item in logs if not item.get("read")),
+        "marked_read": marked,
+        "email_delivery": get_email_config_status(),
+        "alerts": logs,
+    }
+
+
+@mcp.tool()
+def send_test_email_alert(to_email: str = "", owner_email: str = "") -> dict:
+    """Sends a test email notification (and logs it in Firestore) to verify email delivery configuration."""
+    resolved_owner = _effective_owner(owner_email)
+    target = (to_email or resolved_owner).strip().lower()
+    store = get_firestore_store()
+    cfg = get_email_config_status()
+    res = send_and_log_email(
+        store=store,
+        owner_email=resolved_owner,
+        to_email=target,
+        event_type="TEST",
+        headline="Test Email Notification from Capacity Hunter v2",
+        summary="This is a test alert confirming your Capacity Hunter background agent email pipeline.",
+        facts=[
+            ("Recipient", target),
+            ("Delivery Provider", str(cfg.get("provider"))),
+            ("Configured", str(cfg.get("configured"))),
+        ],
+        next_steps=[
+            "You are ready to launch 7-day autonomous background GPU hunts from Claude or the Web Dashboard.",
+        ],
+    )
+    return {
+        "ok": res["ok"],
+        "status": res["status"],
+        "provider": res["provider"],
+        "error": res.get("error", ""),
+        "config": cfg,
+        "notification": res["notification"],
+    }
+
+
+@mcp.tool()
+def configure_slack_notifications(
+    webhook_url: str = "",
+    send_test: bool = True,
+    owner_email: str = "",
+) -> dict:
+    """
+    Connects (or disconnects, if webhook_url is empty) a Slack Incoming Webhook URL
+    so the Capacity Hunter background bot posts rich Block Kit cards directly into your Slack channel.
+    Create one at https://api.slack.com/apps -> Incoming Webhooks -> https://hooks.slack.com/services/...
+    """
+    resolved_owner = _effective_owner(owner_email)
+    store = get_firestore_store()
+    clean_url = validate_slack_webhook_url(webhook_url)
+    store.save_user_notification_settings(resolved_owner, slack_webhook_url=clean_url)
+    channels = get_notification_channels_status(store, resolved_owner)
+
+    if not clean_url:
+        return {
+            "configured": False,
+            "channel": "slack",
+            "disconnected": True,
+            "notification_channels": channels,
+        }
+
+    test_res: dict | None = None
+    if send_test:
+        test_res = send_and_log_slack(
+            store=store,
+            owner_email=resolved_owner,
+            webhook_url=clean_url,
+            event_type="TEST",
+            headline="Capacity Hunter Bot Connected to Slack!",
+            summary="Your autonomous 7-day GPU hunting bot is now connected to this Slack channel.",
+            facts=[
+                ("Account", resolved_owner),
+                ("Channel", "Slack Incoming Webhook"),
+                ("Status", "Ready to alert when GPUs appear"),
+            ],
+            next_steps=[
+                "Start a 7-day background hunt in Tab 3 (Background Hunts) or ask Claude.",
+                "When matching GPUs appear, this bot will immediately post a card here with cost and approval links.",
+            ],
+        )
+
+    return {
+        "configured": True,
+        "channel": "slack",
+        "notification_channels": channels,
+        "test_delivery": test_res,
+    }
+
+
+@mcp.tool()
+def configure_google_chat_notifications(
+    webhook_url: str = "",
+    send_test: bool = True,
+    owner_email: str = "",
+) -> dict:
+    """
+    Connects (or disconnects, if webhook_url is empty) a Google Chat Space Incoming Webhook URL
+    so the Capacity Hunter background bot posts rich alert cards directly into your Google Chat Space.
+    In Google Chat: open a Space -> Apps & integrations -> Add webhooks -> copy the https://chat.googleapis.com/... URL.
+    """
+    resolved_owner = _effective_owner(owner_email)
+    store = get_firestore_store()
+    clean_url = validate_google_chat_webhook_url(webhook_url)
+    store.save_user_notification_settings(resolved_owner, google_chat_webhook_url=clean_url)
+    channels = get_notification_channels_status(store, resolved_owner)
+
+    if not clean_url:
+        return {
+            "configured": False,
+            "channel": "google_chat",
+            "disconnected": True,
+            "notification_channels": channels,
+        }
+
+    test_res: dict | None = None
+    if send_test:
+        test_res = send_and_log_google_chat(
+            store=store,
+            owner_email=resolved_owner,
+            webhook_url=clean_url,
+            event_type="TEST",
+            headline="Capacity Hunter Bot Connected!",
+            summary="Your autonomous 7-day GPU hunting bot is now connected to this Google Chat Space.",
+            facts=[
+                ("Account", resolved_owner),
+                ("Channel", "Google Chat Incoming Webhook"),
+                ("Status", "Ready to alert when GPUs appear"),
+            ],
+            next_steps=[
+                "Start a 7-day background hunt in Tab 3 (Background Hunts) or ask Claude.",
+                "When matching GPUs appear, this bot will immediately post a card here with cost and approval links.",
+            ],
+        )
+
+    return {
+        "configured": True,
+        "channel": "google_chat",
+        "notification_channels": channels,
+        "test_delivery": test_res,
+    }
 
 
 if __name__ == "__main__":
