@@ -30,7 +30,7 @@ class ProposeRequestInput(BaseModel):
     gpu_type: str = Field(..., min_length=1)
     gpu_count: int = Field(default=1, ge=1)
     provisioning_model: Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"] = "DWS_FLEX_START"
-    resource_kind: Literal["VM_INSTANCE", "RESERVATION"] = "VM_INSTANCE"
+    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE"] = "VM_INSTANCE"
 
 
 class DeclineRequestInput(BaseModel):
@@ -51,7 +51,7 @@ class StartBackgroundHuntInput(BaseModel):
     allow_fallback: bool = True
     gcs_bucket_region: Optional[str] = None
     action_mode: Literal["NOTIFY_ONLY", "NOTIFY_AND_PROPOSE", "AUTO_PROVISION"] = "NOTIFY_AND_PROPOSE"
-    resource_kind: Literal["VM_INSTANCE", "RESERVATION"] = "VM_INSTANCE"
+    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE"] = "VM_INSTANCE"
     provisioning_model: Optional[Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"]] = None
     max_hourly_usd: Optional[float] = Field(default=None, gt=0)
     min_spot_obtainability: float = Field(default=0.4, ge=0.0, le=1.0)

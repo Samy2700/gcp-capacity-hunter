@@ -347,7 +347,9 @@ def test_mcp_default_project_id_and_chat_approval_guardrails(monkeypatch: pytest
         assert created["project_id"] == "default-auto-proj"
         assert created["machine_type"] == "a4-highgpu-8g"
         assert created["gpu_count"] == 8
-        assert created["est_hourly_usd"] == round(GPU_CATALOG["nvidia-b200"].hourly_spot_usd * 8, 2)
+        assert created["est_hourly_usd"] == created["cost_breakdown"]["total_hourly_usd"]
+        assert created["cost_breakdown"]["vcpu_hourly_usd"] > 0
+        assert created["cost_breakdown"]["ram_hourly_usd"] > 0
         assert created["zone_check"] == {"zone": "europe-west1-b", "score": 90}
 
         # Chat approval WITHOUT confirm_resource_name -> blocked with confirmation_required

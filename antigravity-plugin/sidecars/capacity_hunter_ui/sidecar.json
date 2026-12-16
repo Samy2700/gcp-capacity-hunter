@@ -1,0 +1,32 @@
+{
+  "command": "bash",
+  "args": ["run_sidecar.sh"],
+  "restart_policy": "always",
+  "display_name": "Capacity Hunter",
+  "description": "Live GCP GPU finder, Workspace IaC patcher, 7-day background hunts, and approval-gated provisioning panel.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": true
+  },
+  "sandbox": {
+    "allow_unrestricted_network": true,
+    "read_only_paths": [
+      "${HOME}/.config/gcloud"
+    ],
+    "read_write_paths": [
+      "${HOME}/.config/capacity-hunter"
+    ]
+  },
+  "ui_config": {
+    "display_name": "Capacity Hunter",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Capacity Hunter",
+        "show_in_toolbar": true,
+        "hide_floating_composer": true
+      }
+    ]
+  }
+}

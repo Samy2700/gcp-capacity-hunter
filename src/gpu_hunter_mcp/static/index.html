@@ -552,16 +552,30 @@
             <input id="f-project" placeholder="auto-detected project" />
           </div>
           <div>
-            <label for="f-gpu">GPU Type</label>
+            <label for="f-gpu">Compute Type (GPU / TPU / High-Mem CPU)</label>
             <select id="f-gpu">
-              <option value="nvidia-b200">NVIDIA B200 (180GB — A4)</option>
-              <option value="nvidia-h200-141gb">NVIDIA H200 (141GB — A3 Ultra)</option>
-              <option value="nvidia-h100-mega-80gb">NVIDIA H100 Mega (80GB — A3 Mega)</option>
-              <option value="nvidia-h100-80gb" selected>NVIDIA H100 (80GB — A3 High)</option>
-              <option value="nvidia-a100-80gb">NVIDIA A100 (80GB — A2 Ultra)</option>
-              <option value="nvidia-tesla-a100">NVIDIA A100 (40GB — A2 High)</option>
-              <option value="nvidia-l4">NVIDIA L4 (24GB — G2)</option>
-              <option value="nvidia-tesla-t4">NVIDIA T4 (16GB — N1)</option>
+              <optgroup label="NVIDIA GPUs">
+                <option value="nvidia-b200">NVIDIA B200 (180GB — A4)</option>
+                <option value="nvidia-h200-141gb">NVIDIA H200 (141GB — A3 Ultra)</option>
+                <option value="nvidia-h100-mega-80gb">NVIDIA H100 Mega (80GB — A3 Mega)</option>
+                <option value="nvidia-h100-80gb" selected>NVIDIA H100 (80GB — A3 High)</option>
+                <option value="nvidia-a100-80gb">NVIDIA A100 (80GB — A2 Ultra)</option>
+                <option value="nvidia-tesla-a100">NVIDIA A100 (40GB — A2 High)</option>
+                <option value="nvidia-l4">NVIDIA L4 (24GB — G2)</option>
+                <option value="nvidia-tesla-t4">NVIDIA T4 (16GB — N1)</option>
+              </optgroup>
+              <optgroup label="Google Cloud TPUs">
+                <option value="tpu-v6e-trillium">Cloud TPU v6e Trillium (32GB HBM/chip)</option>
+                <option value="tpu-v5e">Cloud TPU v5e (16GB HBM/chip)</option>
+                <option value="tpu-v5p">Cloud TPU v5p (95GB HBM/chip)</option>
+              </optgroup>
+              <optgroup label="Large CPU & High-Memory">
+                <option value="c4-highmem-96">C4 High-Memory (96 vCPU, 768GB RAM)</option>
+                <option value="c3-highcpu-176">C3 High-CPU (176 vCPU, 352GB RAM)</option>
+                <option value="m3-ultramem-128">M3 UltraMem (128 vCPU, 3.9TB RAM)</option>
+                <option value="m3-megamem-64">M3 MegaMem (64 vCPU, 976GB RAM)</option>
+                <option value="n4-highmem-80">N4 High-Memory (80 vCPU, 640GB RAM)</option>
+              </optgroup>
             </select>
           </div>
           <div>
@@ -757,16 +771,30 @@
 
           <div class="form-grid">
             <div>
-              <label for="m-gpu">1. Which GPU do you need?</label>
+              <label for="m-gpu">1. Which GPU / TPU / CPU do you need?</label>
               <select id="m-gpu">
-                <option value="nvidia-b200">NVIDIA B200 (180GB — A4)</option>
-                <option value="nvidia-h200-141gb">NVIDIA H200 (141GB — A3 Ultra)</option>
-                <option value="nvidia-h100-mega-80gb">NVIDIA H100 Mega (80GB — A3 Mega)</option>
-                <option value="nvidia-h100-80gb" selected>NVIDIA H100 (80GB — A3 High)</option>
-                <option value="nvidia-a100-80gb">NVIDIA A100 (80GB — A2 Ultra)</option>
-                <option value="nvidia-tesla-a100">NVIDIA A100 (40GB — A2 High)</option>
-                <option value="nvidia-l4">NVIDIA L4 (24GB — G2)</option>
-                <option value="nvidia-tesla-t4">NVIDIA T4 (16GB — N1)</option>
+                <optgroup label="NVIDIA GPUs">
+                  <option value="nvidia-b200">NVIDIA B200 (180GB — A4)</option>
+                  <option value="nvidia-h200-141gb">NVIDIA H200 (141GB — A3 Ultra)</option>
+                  <option value="nvidia-h100-mega-80gb">NVIDIA H100 Mega (80GB — A3 Mega)</option>
+                  <option value="nvidia-h100-80gb" selected>NVIDIA H100 (80GB — A3 High)</option>
+                  <option value="nvidia-a100-80gb">NVIDIA A100 (80GB — A2 Ultra)</option>
+                  <option value="nvidia-tesla-a100">NVIDIA A100 (40GB — A2 High)</option>
+                  <option value="nvidia-l4">NVIDIA L4 (24GB — G2)</option>
+                  <option value="nvidia-tesla-t4">NVIDIA T4 (16GB — N1)</option>
+                </optgroup>
+                <optgroup label="Google Cloud TPUs">
+                  <option value="tpu-v6e-trillium">Cloud TPU v6e Trillium (32GB HBM/chip)</option>
+                  <option value="tpu-v5e">Cloud TPU v5e (16GB HBM/chip)</option>
+                  <option value="tpu-v5p">Cloud TPU v5p (95GB HBM/chip)</option>
+                </optgroup>
+                <optgroup label="Large CPU & High-Memory">
+                  <option value="c4-highmem-96">C4 High-Memory (96 vCPU, 768GB RAM)</option>
+                  <option value="c3-highcpu-176">C3 High-CPU (176 vCPU, 352GB RAM)</option>
+                  <option value="m3-ultramem-128">M3 UltraMem (128 vCPU, 3.9TB RAM)</option>
+                  <option value="m3-megamem-64">M3 MegaMem (64 vCPU, 976GB RAM)</option>
+                  <option value="n4-highmem-80">N4 High-Memory (80 vCPU, 640GB RAM)</option>
+                </optgroup>
               </select>
             </div>
             <div>
