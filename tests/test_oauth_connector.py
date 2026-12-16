@@ -365,6 +365,8 @@ def test_mcp_rpc_over_both_paths_and_refresh_and_owner_enforcement(client: TestC
         assert tool_names == {
             "hunt_gpu_capacity",
             "check_future_capacity",
+            "recommend_gpu_architecture",
+            "diagnose_capacity_blockers",
             "list_recent_hunts",
             "propose_gpu_provisioning",
             "list_my_requests",

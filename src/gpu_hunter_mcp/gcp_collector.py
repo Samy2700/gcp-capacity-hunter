@@ -17,6 +17,7 @@ from gpu_hunter_mcp.catalog import (
     MachineShape,
     resolve_machine_shape,
 )
+from gpu_hunter_mcp.pricing import estimate_hourly_cost
 
 
 def _extract_region_from_zone(zone: str) -> str:
@@ -187,10 +188,13 @@ def _build_console_links(project_id: str, region: str, zone: str, spec: GPUSpec,
         f"https://console.cloud.google.com/iam-admin/quotas?project={project_id}"
         f"&pageState=(%22allQuotasTable%22:(%22f%22:%22{quote(spec.od_quota_metric)}%22))"
     )
-    vm_url = (
-        f"https://console.cloud.google.com/compute/instancesAdd?project={project_id}"
-        f"&zone={zone}&machineType={shape.machine_type}"
-    )
+    if spec.resource_category == "TPU":
+        vm_url = f"https://console.cloud.google.com/compute/tpus/add?project={project_id}"
+    else:
+        vm_url = (
+            f"https://console.cloud.google.com/compute/instancesAdd?project={project_id}"
+            f"&zone={zone}&machineType={shape.machine_type}"
+        )
     logs_url = (
         "https://console.cloud.google.com/logs/query;query="
         f"{quote('protoPayload.status.message:\"ZONE_RESOURCE_POOL_EXHAUSTED\"')}?project={project_id}"
@@ -204,6 +208,48 @@ def _build_console_links(project_id: str, region: str, zone: str, spec: GPUSpec,
 
 def _build_cli_command(project_id: str, zone: str, spec: GPUSpec, shape: MachineShape, model: str) -> str:
     short = spec.slug.replace("nvidia-", "").replace("tesla-", "")
+    if spec.resource_category == "TPU":
+        qr_name = f"tpu-{short}-{shape.total_gpus}"
+        base = (
+            f"gcloud compute tpus queued-resources create {qr_name} "
+            f"--project={project_id} --zone={zone} "
+            f"--node-id={qr_name}-node --accelerator-type={shape.machine_type} "
+            f"--runtime-version={spec.tpu_runtime_version}"
+        )
+        if model == "SPOT":
+            return f"{base} --spot"
+        if model == "DWS_FLEX_START":
+            return f"{base} --provisioning-model=FLEX_START --max-run-duration=7d"
+        return base
+
+    if spec.resource_category == "CPU_MEM":
+        if model == "RESERVATION":
+            return (
+                f"gcloud compute reservations create cpu-res-{short} "
+                f"--project={project_id} --zone={zone} "
+                f"--vm-count={shape.vm_count} --machine-type={shape.machine_type} "
+                f"--require-specific-reservation"
+            )
+        if model == "SPOT":
+            return (
+                f"gcloud compute instances create cpu-spot-{short} "
+                f"--project={project_id} --zone={zone} "
+                f"--machine-type={shape.machine_type} "
+                f"--provisioning-model=SPOT --instance-termination-action=STOP"
+            )
+        if model == "DWS_FLEX_START":
+            return (
+                f"gcloud compute instances create cpu-dws-{short} "
+                f"--project={project_id} --zone={zone} "
+                f"--machine-type={shape.machine_type} "
+                f"--provisioning-model=FLEX_START --max-run-duration=7d"
+            )
+        return (
+            f"gcloud compute instances create cpu-od-{short} "
+            f"--project={project_id} --zone={zone} "
+            f"--machine-type={shape.machine_type}"
+        )
+
     accel_flag = (
         f" --accelerator=type={spec.slug},count={shape.gpus_per_vm}"
         if shape.attach_guest_accelerators
@@ -276,21 +322,58 @@ def run_gpu_hunt(
             q_map[q.metric] = (float(q.limit), float(q.usage))
         regional_quotas[reg.name] = q_map
 
-    # 2. Fetch zone accelerator offerings for primary + fallback GPUs
-    accel_client = compute_v1.AcceleratorTypesClient()
+    # 2. Fetch zone offerings by resource category (GPU / TPU / CPU_MEM)
     zones_by_gpu: dict[str, list[str]] = {spec.slug: [] for spec, _ in target_specs}
-    slug_filter = " OR ".join(f'name="{spec.slug}"' for spec, _ in target_specs)
-    agg_req = compute_v1.AggregatedListAcceleratorTypesRequest(project=project_id, filter=slug_filter)
-    for scope, scoped in accel_client.aggregated_list(request=agg_req):
-        if not scope.startswith("zones/") or not scoped.accelerator_types:
-            continue
-        zone = scope.split("/", 1)[1]
-        region = _extract_region_from_zone(zone)
-        if region not in regional_quotas:
-            continue
-        for acc in scoped.accelerator_types:
-            if acc.name in zones_by_gpu:
-                zones_by_gpu[acc.name].append(zone)
+    gpu_specs = [spec for spec, _ in target_specs if spec.resource_category == "GPU"]
+    tpu_specs = [spec for spec, _ in target_specs if spec.resource_category == "TPU"]
+    cpu_specs = [spec for spec, _ in target_specs if spec.resource_category == "CPU_MEM"]
+
+    if gpu_specs:
+        accel_client = compute_v1.AcceleratorTypesClient()
+        slug_filter = " OR ".join(f'name="{spec.slug}"' for spec in gpu_specs)
+        agg_req = compute_v1.AggregatedListAcceleratorTypesRequest(project=project_id, filter=slug_filter)
+        for scope, scoped in accel_client.aggregated_list(request=agg_req):
+            if not scope.startswith("zones/") or not scoped.accelerator_types:
+                continue
+            zone = scope.split("/", 1)[1]
+            region = _extract_region_from_zone(zone)
+            if region not in regional_quotas:
+                continue
+            for acc in scoped.accelerator_types:
+                if acc.name in zones_by_gpu:
+                    zones_by_gpu[acc.name].append(zone)
+
+    if tpu_specs:
+        for spec in tpu_specs:
+            for zone in spec.supported_zones:
+                region = _extract_region_from_zone(zone)
+                if _matches_geo(region, geo_constraint):
+                    zones_by_gpu[spec.slug].append(zone)
+
+    if cpu_specs:
+        mt_to_slugs: dict[str, list[str]] = {}
+        for spec in cpu_specs:
+            mt = shapes_by_slug[spec.slug].machine_type
+            mt_to_slugs.setdefault(mt, []).append(spec.slug)
+        try:
+            mt_client = compute_v1.MachineTypesClient()
+            mt_filter = " OR ".join(f'name="{mt}"' for mt in mt_to_slugs)
+            mt_req = compute_v1.AggregatedListMachineTypesRequest(project=project_id, filter=mt_filter)
+            for scope, scoped in mt_client.aggregated_list(request=mt_req):
+                if not scope.startswith("zones/") or not scoped.machine_types:
+                    continue
+                zone = scope.split("/", 1)[1]
+                region = _extract_region_from_zone(zone)
+                if region not in regional_quotas:
+                    continue
+                for mt_obj in scoped.machine_types:
+                    for slug in mt_to_slugs.get(mt_obj.name, []):
+                        zones_by_gpu[slug].append(zone)
+        except Exception:
+            # Graceful fallback if MachineTypes API is unavailable or mocked out
+            for spec in cpu_specs:
+                for reg in regional_quotas:
+                    zones_by_gpu[spec.slug].append(f"{reg}-a")
 
     # 3. Fetch stockout logs & idle reservations
     stockouts = _fetch_stockouts_by_zone(project_id)
@@ -312,6 +395,8 @@ def run_gpu_hunt(
         }
         prioritized_tasks: list[tuple[int, int, str, GPUSpec, MachineShape, list[str]]] = []
         for spec, is_fallback in target_specs:
+            if spec.resource_category == "TPU":
+                continue  # Compute Engine advice/capacity is for GCE VMs (GPU & CPU_MEM), not Cloud TPU API
             shape = shapes_by_slug[spec.slug]
             reg_to_zones: dict[str, list[str]] = {}
             for z in sorted(set(zones_by_gpu.get(spec.slug, []))):
@@ -320,7 +405,8 @@ def run_gpu_hunt(
                 q_map = regional_quotas.get(reg, {})
                 sp_lim, sp_use = q_map.get(spec.spot_quota_metric, (0.0, 0.0))
                 sp_free = max(0.0, sp_lim - sp_use)
-                priority = (0 if not is_fallback else 10) + (0 if sp_free >= shape.total_gpus else 5)
+                req_units = (shape.vcpus_per_vm * shape.vm_count) if spec.resource_category == "CPU_MEM" else shape.total_gpus
+                priority = (0 if not is_fallback else 10) + (0 if sp_free >= req_units else 5)
                 hub_rank = preferred_hubs.get(reg, 50)
                 prioritized_tasks.append((priority, hub_rank, reg, spec, shape, reg_zones))
         prioritized_tasks.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -329,16 +415,27 @@ def run_gpu_hunt(
             [(reg, spec, shape, zs) for _, _, reg, spec, shape, zs in prioritized_tasks],
         )
 
-    # 4. Score and rank candidate options
+    # 4. Score and rank candidate options with live Cloud Billing SKU pricing (Accelerator + vCPU + RAM)
     options: list[dict[str, Any]] = []
     for spec, is_fallback in target_specs:
         shape = shapes_by_slug[spec.slug]
-        required_gpus = shape.total_gpus
+        required_units = (
+            shape.vcpus_per_vm * shape.vm_count
+            if spec.resource_category == "CPU_MEM"
+            else shape.total_gpus
+        )
         for zone in sorted(set(zones_by_gpu.get(spec.slug, []))):
             region = _extract_region_from_zone(zone)
             q_map = regional_quotas.get(region, {})
-            od_lim, od_use = q_map.get(spec.od_quota_metric, (0.0, 0.0))
-            sp_lim, sp_use = q_map.get(spec.spot_quota_metric, (0.0, 0.0))
+
+            if spec.resource_category == "CPU_MEM":
+                # Check family CPU quota first, falling back to generic regional CPUS quota
+                od_lim, od_use = q_map.get(spec.od_quota_metric, q_map.get("CPUS", (0.0, 0.0)))
+                sp_lim, sp_use = q_map.get(spec.spot_quota_metric, q_map.get("PREEMPTIBLE_CPUS", (0.0, 0.0)))
+            else:
+                od_lim, od_use = q_map.get(spec.od_quota_metric, (0.0, 0.0))
+                sp_lim, sp_use = q_map.get(spec.spot_quota_metric, (0.0, 0.0))
+
             od_free = max(0.0, od_lim - od_use)
             sp_free = max(0.0, sp_lim - sp_use)
             zone_stockouts = stockouts.get(zone, 0)
@@ -348,26 +445,40 @@ def run_gpu_hunt(
             spot_est_uptime = advice_entry.get("estimated_uptime") if advice_entry else None
 
             # Determine best consumption path
-            if res_free >= required_gpus:
+            if spec.resource_category == "TPU":
+                # Cloud TPU quotas are managed via tpu.googleapis.com (Queued Resources support Spot/DWS/On-Demand)
+                if consumption_model == "SPOT":
+                    path = "SPOT"
+                    approval_type = "Self-Service (Cloud TPU Queued Resource)"
+                    score = 80
+                elif consumption_model == "ON_DEMAND":
+                    path = "ON_DEMAND"
+                    approval_type = "Self-Service (Cloud TPU Queued Resource)"
+                    score = 84
+                else:
+                    path = "DWS_FLEX_START" if spec.supports_calendar_mode else "SPOT"
+                    approval_type = "Self-Service (Cloud TPU Queued Resource)"
+                    score = 82
+            elif res_free >= required_units:
                 path = "RESERVATION"
                 approval_type = "Self-Service (Idle Reservation)"
-                est_hr = round(spec.hourly_ondemand_usd * required_gpus, 2)
                 score = 98
-            elif consumption_model in ("ANY", "ON_DEMAND") and od_free >= required_gpus:
+            elif consumption_model in ("ANY", "ON_DEMAND") and od_free >= required_units:
                 path = "ON_DEMAND"
                 approval_type = "Self-Service (Quota Ready)"
-                est_hr = round(spec.hourly_ondemand_usd * required_gpus, 2)
                 score = 92
-            elif consumption_model in ("ANY", "SPOT", "DWS_FLEX_START") and sp_free >= required_gpus:
+            elif consumption_model in ("ANY", "SPOT", "DWS_FLEX_START") and sp_free >= required_units:
                 path = "DWS_FLEX_START" if consumption_model == "DWS_FLEX_START" else "SPOT"
                 approval_type = "Self-Service (Spot / DWS Quota)"
-                est_hr = round(spec.hourly_spot_usd * required_gpus, 2)
                 score = 78
             else:
                 path = "QUOTA_INCREASE_NEEDED"
                 approval_type = "Google Approval Required"
-                est_hr = round(spec.hourly_ondemand_usd * required_gpus, 2)
                 score = 35
+
+            pricing_model = "ON_DEMAND" if path in ("RESERVATION", "QUOTA_INCREASE_NEEDED") else path
+            cost_breakdown = estimate_hourly_cost(spec, shape, region=region, consumption_model=pricing_model)
+            est_hr = cost_breakdown["total_hourly_usd"]
 
             if is_fallback:
                 score -= 18
@@ -390,11 +501,15 @@ def run_gpu_hunt(
                 "zone": zone,
                 "gpu_type": spec.slug,
                 "gpu_display": spec.display_name,
+                "resource_category": spec.resource_category,
                 "is_fallback": is_fallback,
                 "machine_type": shape.machine_type,
+                "tpu_topology": shape.tpu_topology,
                 "gpus_per_vm": shape.gpus_per_vm,
                 "vm_count": shape.vm_count,
                 "total_gpus": shape.total_gpus,
+                "vcpus_total": cost_breakdown["vcpus_total"],
+                "ram_gb_total": cost_breakdown["ram_gb_total"],
                 "sizing_note": shape.sizing_note,
                 "consumption_path": path,
                 "approval_type": approval_type,
@@ -405,6 +520,7 @@ def run_gpu_hunt(
                 "spot_estimated_uptime": spot_est_uptime,
                 "supports_calendar_mode": spec.supports_calendar_mode,
                 "est_hourly_usd": est_hr,
+                "cost_breakdown": cost_breakdown,
                 "egress_warning": egress_warning,
                 "cli_command": _build_cli_command(project_id, zone, spec, shape, path),
                 "console_links": _build_console_links(project_id, region, zone, spec, shape),

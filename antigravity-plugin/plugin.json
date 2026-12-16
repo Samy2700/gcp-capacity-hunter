@@ -1,0 +1,11 @@
+{
+  "name": "capacity-hunter",
+  "version": "2.2.0",
+  "description": "Chat-first GCP GPU Capacity Advisor, autonomous 7-day background hunting agent, Workspace IaC patcher, and optional AuxPane visual dashboard.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "I need to fine-tune a 70B LLM in Europe under $40/hr — what GPU should I use, check live GCP availability, and tell me what to do",
+    "I'm hitting ZONE_RESOURCE_POOL_EXHAUSTED on 8x H100 in Europe — diagnose why, suggest pivots, and start a $0 7-day background hunt",
+    "Find the best available GPU zone right now and patch my workspace Terraform/YAML configs"
+  ]
+}

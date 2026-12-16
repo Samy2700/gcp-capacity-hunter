@@ -8,6 +8,10 @@ from gpu_hunter_mcp.auth_context import CURRENT_AUTH_EMAIL, CURRENT_CALL_SOURCE
 from gpu_hunter_mcp.background_worker import run_worker_tick, validate_mission_spec
 from gpu_hunter_mcp.firestore_store import FirestoreStore, summarize_missions
 from gpu_hunter_mcp.gcp_collector import run_calendar_mode_check, run_gpu_hunt
+from gpu_hunter_mcp.local_mcp import (
+    diagnose_capacity_blockers as _diagnose_capacity_blockers,
+    recommend_gpu_architecture as _recommend_gpu_architecture,
+)
 from gpu_hunter_mcp.notifier import (
     detect_and_validate_chat_webhook_url,
     get_email_config_status,
@@ -75,11 +79,14 @@ def hunt_gpu_capacity(
     include_capacity_advice: bool = True,
 ) -> dict:
     """
-    Inspects GCP Compute Engine zones, regional On-Demand & Spot quotas, idle reservations,
-    48-hour Cloud Logging stockout events, and live GCP Spot Capacity Advisor scores.
-    Leave project_id empty to automatically use the deployed GCP project.
-    Supported gpu_type values: nvidia-b200, nvidia-h200-141gb, nvidia-h100-mega-80gb,
-    nvidia-h100-80gb, nvidia-a100-80gb, nvidia-tesla-a100, nvidia-l4, nvidia-tesla-t4.
+    Inspects GCP Compute Engine / Cloud TPU zones, regional quotas, idle reservations,
+    48-hour Cloud Logging stockout events, Spot Capacity Advisor scores, and live Cloud Billing SKU pricing
+    (Accelerator + vCPU + RAM). Leave project_id empty to automatically use the deployed GCP project.
+    Supported gpu_type values:
+      GPUs: nvidia-b200, nvidia-h200-141gb, nvidia-h100-mega-80gb, nvidia-h100-80gb,
+            nvidia-a100-80gb, nvidia-tesla-a100, nvidia-l4, nvidia-tesla-t4.
+      Cloud TPUs: tpu-v6e-trillium, tpu-v5e, tpu-v5p.
+      Large CPU/Memory: c4-highmem-96, c3-highcpu-176, m3-ultramem-128, m3-megamem-64, n4-highmem-80.
     """
     resolved_project = _resolve_project_id(project_id)
     result = run_gpu_hunt(
@@ -130,6 +137,61 @@ def check_future_capacity(
 
 
 @mcp.tool()
+def recommend_gpu_architecture(
+    workload_type: Literal["inference", "lora", "qlora", "fine_tuning", "full_training", "cpu_memory", "analytics", "sap", "ray_head"] = "inference",
+    model_params_b: float = 70.0,
+    precision: Literal["bf16", "fp16", "fp8", "int8", "int4", "fp32"] = "bf16",
+    max_hourly_usd: Optional[float] = None,
+    duration_hours: int = 24,
+    geo_constraint: Literal["EU", "US", "APAC", "GLOBAL"] = "GLOBAL",
+    sla_priority: Literal["cost", "balanced", "production"] = "balanced",
+    include_tpus: bool = True,
+    min_ram_gb: Optional[int] = None,
+) -> dict:
+    """
+    Principal GCP AI & Compute sizing advisor across NVIDIA GPUs, Cloud TPUs (v6e Trillium, v5e, v5p),
+    and Large CPU/Memory VMs (C4, C3, M3, N4) with full Accelerator + vCPU + RAM hourly SKU pricing.
+    """
+    return _recommend_gpu_architecture(
+        workload_type=workload_type,
+        model_params_b=model_params_b,
+        precision=precision,
+        max_hourly_usd=max_hourly_usd,
+        duration_hours=duration_hours,
+        geo_constraint=geo_constraint,
+        sla_priority=sla_priority,
+        include_tpus=include_tpus,
+        min_ram_gb=min_ram_gb,
+    )
+
+
+@mcp.tool()
+def diagnose_capacity_blockers(
+    gpu_type: str = "nvidia-h100-80gb",
+    gpu_count: int = 8,
+    project_id: str = "",
+    geo_constraint: Literal["EU", "US", "APAC", "GLOBAL"] = "GLOBAL",
+    error_message: str = "",
+    quota_od_free: Optional[float] = None,
+    quota_spot_free: Optional[float] = None,
+) -> dict:
+    """
+    Diagnoses GPU/TPU/CPU quota=0 vs ZONE_RESOURCE_POOL_EXHAUSTED stockouts and returns exact GCP
+    quota metrics, Console quota-increase deep-links, fallback families, and recovery options.
+    """
+    resolved_project = (project_id or os.getenv("GOOGLE_CLOUD_PROJECT", "")).strip()
+    return _diagnose_capacity_blockers(
+        gpu_type=gpu_type,
+        gpu_count=gpu_count,
+        project_id=resolved_project,
+        geo_constraint=geo_constraint,
+        error_message=error_message,
+        quota_od_free=quota_od_free,
+        quota_spot_free=quota_spot_free,
+    )
+
+
+@mcp.tool()
 def list_recent_hunts(limit: int = 10) -> dict:
     """Lists recent GPU capacity hunt snapshots saved in Cloud Firestore."""
     hunts = get_firestore_store().list_hunts(limit=limit)
@@ -143,7 +205,7 @@ def propose_gpu_provisioning(
     project_id: str = "",
     gpu_count: int = 1,
     provisioning_model: Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"] = "DWS_FLEX_START",
-    resource_kind: Literal["VM_INSTANCE", "RESERVATION"] = "VM_INSTANCE",
+    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE"] = "VM_INSTANCE",
     owner_email: str = "",
 ) -> dict:
     """

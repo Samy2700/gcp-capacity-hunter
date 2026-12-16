@@ -3,10 +3,14 @@ from typing import Any, Literal, Optional
 import uuid
 
 from google.api_core.exceptions import GoogleAPIError, NotFound
+import google.auth
+from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.cloud import compute_v1
+import httpx
 
 from gpu_hunter_mcp.catalog import GPU_CATALOG, resolve_machine_shape
 from gpu_hunter_mcp.gcp_collector import run_gpu_hunt
+from gpu_hunter_mcp.pricing import estimate_hourly_cost
 
 
 def resolve_network_interface(project_id: str, region: str) -> dict[str, str]:
@@ -49,18 +53,25 @@ def build_instance_payload(
     short_gpu = gpu_type.replace("nvidia-", "").replace("tesla-", "")[:10]
     name = instance_name or f"gpu-hunter-{short_gpu}-{uuid.uuid4().hex[:6]}"
 
-    scheduling: dict[str, Any] = {
-        "on_host_maintenance": "TERMINATE",
-        "automatic_restart": False,
-    }
-    if provisioning_model == "SPOT":
-        scheduling["provisioning_model"] = "SPOT"
-        scheduling["instance_termination_action"] = "STOP"
-    elif provisioning_model == "DWS_FLEX_START":
-        scheduling["provisioning_model"] = "FLEX_START"
-        scheduling["max_run_duration"] = {"seconds": 7 * 24 * 3600}
+    if spec.resource_category == "CPU_MEM" and provisioning_model == "ON_DEMAND":
+        scheduling: dict[str, Any] = {
+            "on_host_maintenance": "MIGRATE",
+            "automatic_restart": True,
+            "provisioning_model": "STANDARD",
+        }
     else:
-        scheduling["provisioning_model"] = "STANDARD"
+        scheduling = {
+            "on_host_maintenance": "TERMINATE",
+            "automatic_restart": False,
+        }
+        if provisioning_model == "SPOT":
+            scheduling["provisioning_model"] = "SPOT"
+            scheduling["instance_termination_action"] = "STOP"
+        elif provisioning_model == "DWS_FLEX_START":
+            scheduling["provisioning_model"] = "FLEX_START"
+            scheduling["max_run_duration"] = {"seconds": 7 * 24 * 3600}
+        else:
+            scheduling["provisioning_model"] = "STANDARD"
 
     payload: dict[str, Any] = {
         "name": name,
@@ -133,24 +144,77 @@ def build_reservation_payload(
     }
 
 
+def build_tpu_queued_resource_payload(
+    project_id: str,
+    zone: str,
+    tpu_type: str,
+    chip_count: int,
+    provisioning_model: Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"] = "DWS_FLEX_START",
+    queued_resource_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Builds a Cloud TPU v2 QueuedResource payload for v5e, v5p, or v6e Trillium."""
+    spec = GPU_CATALOG.get(tpu_type)
+    if not spec or spec.resource_category != "TPU":
+        raise ValueError(f"Unsupported Cloud TPU type '{tpu_type}'.")
+    shape = resolve_machine_shape(spec, chip_count)
+    short = tpu_type.replace("tpu-", "")[:10]
+    qr_name = queued_resource_name or f"tpu-hunter-{short}-{uuid.uuid4().hex[:6]}"
+    node_spec: dict[str, Any] = {
+        "parent": f"projects/{project_id}/locations/{zone}",
+        "nodeId": f"{qr_name}-node",
+        "node": {
+            "acceleratorType": shape.machine_type,
+            "runtimeVersion": spec.tpu_runtime_version,
+            "networkConfig": {"enableExternalIps": False},
+            "labels": {"managed-by": "capacity-hunter-mcp", "provisioning-model": provisioning_model.lower()},
+        },
+    }
+    payload: dict[str, Any] = {
+        "name": qr_name,
+        "zone": zone,
+        "tpu": {"nodeSpec": [node_spec]},
+    }
+    if provisioning_model == "SPOT":
+        payload["spot"] = {}
+    elif provisioning_model == "DWS_FLEX_START":
+        payload["provisioningModel"] = "FLEX_START"
+        payload["queueingPolicy"] = {"validUntilDuration": f"{7 * 24 * 3600}s"}
+    else:
+        payload["guaranteed"] = {}
+    return payload
+
+
+def _get_cloud_platform_token() -> str:
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    if not creds.valid or not creds.token:
+        creds.refresh(GoogleAuthRequest())
+    if not creds.token:
+        raise RuntimeError("Could not obtain GCP access token for Cloud TPU API.")
+    return str(creds.token)
+
+
 def build_provisioning_proposal(
     project_id: str,
     zone: str,
     gpu_type: str,
     gpu_count: int,
     provisioning_model: Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"],
-    resource_kind: Literal["VM_INSTANCE", "RESERVATION"],
+    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE"],
     owner_email: str,
 ) -> dict[str, Any]:
     """
     Validates quota & zone support and constructs an immutable AWAITING_APPROVAL proposal.
-    Enforces GCP's rule that Reservations only support ON_DEMAND (rejecting invalid combinations explicitly).
+    Supports NVIDIA GPUs, Cloud TPUs (v5e/v5p/v6e via QueuedResource), and Large CPU/RAM VMs,
+    with full Cloud Billing SKU cost breakdown (Accelerator + vCPU + RAM).
     """
     spec = GPU_CATALOG.get(gpu_type)
     if not spec:
         raise ValueError(f"Unsupported gpu_type '{gpu_type}'.")
 
-    if resource_kind == "RESERVATION" and provisioning_model != "ON_DEMAND":
+    effective_kind: str = resource_kind
+    if spec.resource_category == "TPU":
+        effective_kind = "TPU_QUEUED_RESOURCE"
+    elif resource_kind == "RESERVATION" and provisioning_model != "ON_DEMAND":
         raise ValueError(
             "Compute Engine Reservations only support provisioning_model='ON_DEMAND'. "
             "Use resource_kind='VM_INSTANCE' for SPOT or DWS_FLEX_START."
@@ -158,7 +222,15 @@ def build_provisioning_proposal(
 
     shape = resolve_machine_shape(spec, gpu_count)
     region = zone.rsplit("-", 1)[0]
-    if resource_kind == "RESERVATION":
+    if effective_kind == "TPU_QUEUED_RESOURCE":
+        gcp_payload = build_tpu_queued_resource_payload(
+            project_id=project_id,
+            zone=zone,
+            tpu_type=gpu_type,
+            chip_count=gpu_count,
+            provisioning_model=provisioning_model,
+        )
+    elif effective_kind == "RESERVATION":
         gcp_payload = build_reservation_payload(zone=zone, gpu_type=gpu_type, gpu_count=gpu_count)
     else:
         net_iface = resolve_network_interface(project_id=project_id, region=region)
@@ -171,11 +243,13 @@ def build_provisioning_proposal(
             network_interface=net_iface,
         )
 
-    est_hourly = round(
-        (spec.hourly_spot_usd if provisioning_model in ("SPOT", "DWS_FLEX_START") else spec.hourly_ondemand_usd)
-        * shape.total_gpus,
-        2,
+    cost_breakdown = estimate_hourly_cost(
+        spec,
+        shape,
+        region=region,
+        consumption_model=provisioning_model,
     )
+    est_hourly = cost_breakdown["total_hourly_usd"]
 
     # Read-only quota & zone check across ALL candidate zones (not truncated to top 12)
     hunt = run_gpu_hunt(
@@ -199,16 +273,19 @@ def build_provisioning_proposal(
         "region": region,
         "zone": zone,
         "gpu_type": gpu_type,
+        "resource_category": spec.resource_category,
         "gpu_count": shape.total_gpus,
         "requested_gpu_count": gpu_count,
         "gpus_per_vm": shape.gpus_per_vm,
         "vm_count": shape.vm_count,
         "machine_type": shape.machine_type,
+        "tpu_topology": shape.tpu_topology,
         "sizing_note": shape.sizing_note,
         "provisioning_model": provisioning_model,
-        "resource_kind": resource_kind,
+        "resource_kind": effective_kind,
         "gcp_resource_name": gcp_payload["name"],
         "est_hourly_usd": est_hourly,
+        "cost_breakdown": cost_breakdown,
         "zone_check": zone_check,
         "gcp_payload": gcp_payload,
     }
@@ -228,6 +305,32 @@ def execute_gcp_provisioning(
     payload = doc["gcp_payload"]
 
     try:
+        if kind == "TPU_QUEUED_RESOURCE":
+            token = _get_cloud_platform_token()
+            qr_id = payload["name"]
+            tpu_body = {k: v for k, v in payload.items() if k not in ("name", "zone")}
+            url = (
+                f"https://tpu.googleapis.com/v2/projects/{project_id}/locations/{zone}"
+                f"/queuedResources?queuedResourceId={qr_id}"
+            )
+            resp = httpx.post(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json=tpu_body,
+                timeout=30.0,
+            )
+            if resp.status_code >= 400:
+                return {"ok": False, "status": "FAILED", "error": f"Cloud TPU API HTTP {resp.status_code}: {resp.text[:300]}"}
+            op_data = resp.json()
+            return {
+                "ok": True,
+                "status": "PROVISIONING",
+                "pending": True,
+                "operation_name": str(op_data.get("name") or qr_id),
+                "gcp_resource_name": qr_id,
+                "resource_kind": kind,
+                "message": f"Cloud TPU QueuedResource '{qr_id}' submitted in {zone}. Status will auto-sync as capacity is allocated.",
+            }
         if kind == "RESERVATION":
             client = compute_v1.ReservationsClient()
             op = client.insert(
@@ -290,6 +393,15 @@ def delete_gcp_resource(doc: dict[str, Any], wait_timeout_seconds: int = 60) -> 
         return {"gcp_deleted": False, "reason": "Missing gcp_resource_name."}
 
     try:
+        if kind == "TPU_QUEUED_RESOURCE":
+            token = _get_cloud_platform_token()
+            url = f"https://tpu.googleapis.com/v2/projects/{project_id}/locations/{zone}/queuedResources/{name}?force=true"
+            resp = httpx.delete(url, headers={"Authorization": f"Bearer {token}"}, timeout=30.0)
+            if resp.status_code == 404:
+                return {"gcp_deleted": True, "reason": f"TPU QueuedResource '{name}' was already deleted in GCP."}
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Failed to delete Cloud TPU QueuedResource '{name}': HTTP {resp.status_code} {resp.text[:250]}")
+            return {"gcp_deleted": True, "gcp_resource_name": name, "resource_kind": kind}
         if kind == "RESERVATION":
             op = compute_v1.ReservationsClient().delete(project=project_id, zone=zone, reservation=name)
         else:
@@ -317,6 +429,25 @@ def sync_gcp_operation_status(doc: dict[str, Any]) -> dict[str, Any]:
     op_name = str(doc.get("operation_name") or "").strip()
     kind = doc.get("resource_kind", "VM_INSTANCE")
     name = str(doc.get("gcp_resource_name") or "").strip()
+
+    if kind == "TPU_QUEUED_RESOURCE" and name:
+        try:
+            token = _get_cloud_platform_token()
+            url = f"https://tpu.googleapis.com/v2/projects/{project_id}/locations/{zone}/queuedResources/{name}"
+            resp = httpx.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=20.0)
+            if resp.status_code == 404:
+                return {"updated": False, "status": "PROVISIONING", "operation_note": f"TPU QueuedResource '{name}' not found in {zone}."}
+            if resp.status_code >= 400:
+                return {"updated": False, "status": "PROVISIONING", "operation_note": f"Cloud TPU API HTTP {resp.status_code}"}
+            qr = resp.json()
+            state = str((qr.get("state") or {}).get("state") or "").upper()
+            if state == "ACTIVE":
+                return {"updated": True, "status": "PROVISIONED", "operation_note": f"Cloud TPU QueuedResource '{name}' is ACTIVE."}
+            if state in ("FAILED", "SUSPENDED"):
+                return {"updated": True, "status": "FAILED", "error": f"Cloud TPU QueuedResource entered state {state}."}
+            return {"updated": False, "status": "PROVISIONING", "operation_note": f"Cloud TPU QueuedResource '{name}' state: {state or 'WAITING'}."}
+        except Exception as exc:
+            return {"updated": False, "status": "PROVISIONING", "operation_note": f"Could not query Cloud TPU API: {exc}"}
 
     if op_name:
         try:

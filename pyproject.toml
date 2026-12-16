@@ -24,6 +24,7 @@ dev = [
 
 [project.scripts]
 gpu-hunter-desktop = "gpu_hunter_mcp.desktop_proxy:main"
+gpu-hunter-local-mcp = "gpu_hunter_mcp.local_mcp:main"
 
 [build-system]
 requires = ["setuptools>=68.0"]

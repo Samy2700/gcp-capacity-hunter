@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Capacity Hunter — Antigravity Side-Pane</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/preload.js"></script>
+</head>
+<body>
+  <div class="wrapper">
+    <div class="header">
+      <div>
+        <div class="title-row">
+          <h1>Capacity Hunter</h1>
+          <span id="mode-pill" class="badge badge-accent">Local ADC ($0)</span>
+        </div>
+        <div id="project-sub" class="subtitle">Detecting default GCP project...</div>
+      </div>
+      <button type="button" class="btn btn-sm btn-secondary" onclick="refreshAll()">Refresh</button>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button id="tbtn-hunt" class="tab-btn active" onclick="switchTab('hunt', this)">1. Live Hunt</button>
+      <button id="tbtn-missions" class="tab-btn" onclick="switchTab('missions', this)">2. 7-Day Hunts</button>
+      <button id="tbtn-approvals" class="tab-btn" onclick="switchTab('approvals', this)">3. Approvals</button>
+    </div>
+
+    <!-- ================================================================
+         TAB 1: LIVE HUNT + WORKSPACE IAC PATCHING
+         ================================================================ -->
+    <section id="tab-hunt">
+      <div class="card">
+        <h2>Instant GPU Capacity Finder</h2>
+        <div class="grid-2">
+          <div>
+            <label for="h-project">GCP Project ID</label>
+            <input id="h-project" placeholder="auto-detected gcloud project" />
+          </div>
+          <div>
+            <label for="h-gpu">Compute (GPU / TPU / CPU)</label>
+            <select id="h-gpu">
+              <optgroup label="NVIDIA GPUs">
+                <option value="nvidia-b200">NVIDIA B200 (A4)</option>
+                <option value="nvidia-h200-141gb">NVIDIA H200 (A3 Ultra)</option>
+                <option value="nvidia-h100-mega-80gb">NVIDIA H100 Mega (A3 Mega)</option>
+                <option value="nvidia-h100-80gb" selected>NVIDIA H100 (A3 High)</option>
+                <option value="nvidia-a100-80gb">NVIDIA A100 80GB (A2 Ultra)</option>
+                <option value="nvidia-tesla-a100">NVIDIA A100 40GB (A2 High)</option>
+                <option value="nvidia-l4">NVIDIA L4 (G2)</option>
+                <option value="nvidia-tesla-t4">NVIDIA T4 (N1)</option>
+              </optgroup>
+              <optgroup label="Cloud TPUs">
+                <option value="tpu-v6e-trillium">TPU v6e Trillium</option>
+                <option value="tpu-v5e">TPU v5e</option>
+                <option value="tpu-v5p">TPU v5p</option>
+              </optgroup>
+              <optgroup label="Large CPU / Memory">
+                <option value="c4-highmem-96">C4 HighMem (96 vCPU, 768GB)</option>
+                <option value="c3-highcpu-176">C3 HighCPU (176 vCPU, 352GB)</option>
+                <option value="m3-ultramem-128">M3 UltraMem (128 vCPU, 3.9TB)</option>
+                <option value="m3-megamem-64">M3 MegaMem (64 vCPU, 976GB)</option>
+                <option value="n4-highmem-80">N4 HighMem (80 vCPU, 640GB)</option>
+              </optgroup>
+            </select>
+          </div>
+          <div>
+            <label for="h-count">GPU Count</label>
+            <input id="h-count" type="number" min="1" value="8" />
+          </div>
+          <div>
+            <label for="h-geo">Region / Geo</label>
+            <select id="h-geo">
+              <option value="EU" selected>Europe (EU)</option>
+              <option value="US">United States (US)</option>
+              <option value="APAC">Asia-Pacific (APAC)</option>
+              <option value="GLOBAL">Global</option>
+            </select>
+          </div>
+          <div>
+            <label for="h-model">Consumption Model</label>
+            <select id="h-model">
+              <option value="ANY" selected>Best Available</option>
+              <option value="ON_DEMAND">On-Demand</option>
+              <option value="SPOT">Spot</option>
+              <option value="DWS_FLEX_START">DWS Flex-Start</option>
+              <option value="RESERVATION">Reservation</option>
+            </select>
+          </div>
+          <div style="display:flex; align-items:flex-end;">
+            <button type="button" id="btn-hunt" class="btn" style="width:100%;" onclick="runLiveHunt()">Hunt Capacity</button>
+          </div>
+        </div>
+        <div id="hunt-status" class="status-bar hidden"></div>
+      </div>
+
+      <div id="hunt-results"></div>
+    </section>
+
+    <!-- ================================================================
+         TAB 2: 7-DAY AUTONOMOUS BACKGROUND HUNTS + CLOUD AGENT UPGRADE
+         ================================================================ -->
+    <section id="tab-missions" class="hidden">
+      <!-- Upgrade / Connect card (shown when in Local-Only mode) -->
+      <div id="cloud-connect-card" class="card">
+        <h2>Enable 7-Day Autonomous Background Hunts</h2>
+        <div class="muted" style="margin-bottom:10px;">
+          Right now you're in <strong>Instant Local Mode</strong> (zero deploy). To hunt 24/7 for 7 days with Slack/Google Chat/Email alerts and $0 approval proposals, connect an existing Capacity Hunter v2 deployment or deploy it into your GCP project.
+        </div>
+
+        <div class="grid-2">
+          <div style="grid-column: 1 / -1;">
+            <label for="c-url">Capacity Hunter Web / Gateway URL</label>
+            <input id="c-url" placeholder="https://capacity-hunter-gw-....ew.gateway.dev" />
+          </div>
+          <div>
+            <label for="c-auth">Auth Method</label>
+            <select id="c-auth" onchange="toggleAuthFields()">
+              <option value="passcode" selected>Email + Connector Access Code</option>
+              <option value="iam">Direct Cloud Run IAM (gcloud token)</option>
+            </select>
+          </div>
+          <div id="c-email-wrap">
+            <label for="c-email">Authorized Email</label>
+            <input id="c-email" type="email" placeholder="you@company.com" />
+          </div>
+          <div id="c-code-wrap" style="grid-column: 1 / -1;">
+            <label for="c-code">Connector Access Code</label>
+            <input id="c-code" type="password" placeholder="From ./deploy.sh --show-info" />
+          </div>
+        </div>
+
+        <div class="row-actions" style="margin-top:10px;">
+          <button type="button" id="btn-connect" class="btn" onclick="connectCloud()">Connect Cloud Agent</button>
+          <button type="button" class="btn btn-secondary" onclick="askAgentToDeploy()">Deploy ./deploy.sh via Agent →</button>
+        </div>
+        <div id="connect-status" class="status-bar hidden"></div>
+      </div>
+
+      <!-- Connected 7-Day Background Hunts Panel -->
+      <div id="cloud-missions-panel" class="hidden">
+        <div class="card">
+          <div class="option-head">
+            <div>
+              <strong id="cloud-banner-url" class="mono" style="font-size:11.5px;">Connected</strong>
+              <div id="chat-bot-detail" class="muted">Checking Slack / Google Chat webhook...</div>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="disconnectCloud()">Disconnect</button>
+          </div>
+
+          <div style="margin-top:10px; display:flex; gap:6px;">
+            <input id="w-url" placeholder="Slack (hooks.slack.com) or Google Chat webhook URL" />
+            <button type="button" class="btn btn-sm" onclick="saveWebhook()">Save &amp; Test</button>
+          </div>
+          <div id="webhook-status" class="status-bar hidden"></div>
+        </div>
+
+        <div class="card">
+          <h2>Start 7-Day Background Hunt</h2>
+          <div class="grid-2">
+            <div>
+              <label for="m-gpu">Compute</label>
+              <select id="m-gpu">
+                <optgroup label="NVIDIA GPUs">
+                  <option value="nvidia-b200">NVIDIA B200</option>
+                  <option value="nvidia-h200-141gb">NVIDIA H200</option>
+                  <option value="nvidia-h100-mega-80gb">NVIDIA H100 Mega</option>
+                  <option value="nvidia-h100-80gb" selected>NVIDIA H100</option>
+                  <option value="nvidia-a100-80gb">NVIDIA A100 80GB</option>
+                  <option value="nvidia-l4">NVIDIA L4</option>
+                  <option value="nvidia-tesla-t4">NVIDIA T4</option>
+                </optgroup>
+                <optgroup label="Cloud TPUs">
+                  <option value="tpu-v6e-trillium">TPU v6e Trillium</option>
+                  <option value="tpu-v5e">TPU v5e</option>
+                  <option value="tpu-v5p">TPU v5p</option>
+                </optgroup>
+                <optgroup label="Large CPU / Memory">
+                  <option value="c4-highmem-96">C4 HighMem 96</option>
+                  <option value="c3-highcpu-176">C3 HighCPU 176</option>
+                  <option value="m3-ultramem-128">M3 UltraMem 128</option>
+                  <option value="m3-megamem-64">M3 MegaMem 64</option>
+                  <option value="n4-highmem-80">N4 HighMem 80</option>
+                </optgroup>
+              </select>
+            </div>
+            <div>
+              <label for="m-count">Count</label>
+              <input id="m-count" type="number" min="1" value="8" />
+            </div>
+            <div>
+              <label for="m-geo">Region</label>
+              <select id="m-geo">
+                <option value="EU" selected>Europe (EU)</option>
+                <option value="US">United States (US)</option>
+                <option value="APAC">APAC</option>
+                <option value="GLOBAL">Global</option>
+              </select>
+            </div>
+            <div>
+              <label for="m-days">Days (1–30)</label>
+              <input id="m-days" type="number" min="1" max="30" value="7" />
+            </div>
+            <div style="grid-column: 1 / -1;">
+              <label for="m-mode">When Found</label>
+              <select id="m-mode">
+                <option value="NOTIFY_AND_PROPOSE" selected>Ask Me First ($0 — Recommended)</option>
+                <option value="NOTIFY_ONLY">Just Notify Me ($0)</option>
+              </select>
+            </div>
+          </div>
+          <div class="row-actions">
+            <button type="button" id="btn-start-m" class="btn" onclick="startMission()">Start Background Hunt</button>
+          </div>
+          <div id="mission-status" class="status-bar hidden"></div>
+        </div>
+
+        <div class="card">
+          <h2>Active &amp; Past Hunts</h2>
+          <div id="missions-list" class="muted">Loading...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         TAB 3: PROPOSALS & APPROVALS
+         ================================================================ -->
+    <section id="tab-approvals" class="hidden">
+      <div id="approvals-local-note" class="card">
+        <h2>Proposals &amp; Approvals</h2>
+        <div class="muted">Connect your Cloud Agent in <strong>Tab 2 (7-Day Hunts)</strong> to review, approve, or tear down GCP proposals right here.</div>
+      </div>
+      <div id="approvals-panel" class="hidden">
+        <div class="card">
+          <div class="option-head">
+            <h2 style="margin:0;">My Proposals &amp; Live GPUs</h2>
+            <span id="burn-pill" class="badge">$0.00/hr live</span>
+          </div>
+          <div id="requests-list" class="muted" style="margin-top:8px;">Loading...</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+<script>
+let isCloudConnected = false;
+let lastHunt = null;
+
+function esc(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function showStatus(id, msg, isErr = false) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (!msg) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  el.textContent = msg;
+  el.classList.toggle("error", Boolean(isErr));
+  el.classList.remove("hidden");
+}
+
+async function apiPost(path, body = {}) {
+  const resp = await window.sidecar.fetch(path, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.error || data.detail || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+function switchTab(name, btn) {
+  ["hunt", "missions", "approvals"].forEach(t => {
+    document.getElementById("tab-" + t).classList.add("hidden");
+  });
+  document.getElementById("tab-" + name).classList.remove("hidden");
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  if (btn) btn.classList.add("active");
+  if (name === "missions" && isCloudConnected) loadMissions();
+  if (name === "approvals" && isCloudConnected) loadRequests();
+}
+
+function toggleAuthFields() {
+  const isIam = document.getElementById("c-auth").value === "iam";
+  document.getElementById("c-email-wrap").classList.toggle("hidden", isIam);
+  document.getElementById("c-code-wrap").classList.toggle("hidden", isIam);
+}
+
+async function loadStatus() {
+  try {
+    const st = await apiPost("/api/status");
+    isCloudConnected = Boolean(st.cloud && st.cloud.connected);
+    const pill = document.getElementById("mode-pill");
+    const sub = document.getElementById("project-sub");
+    if (st.default_project && !document.getElementById("h-project").value) {
+      document.getElementById("h-project").value = st.default_project;
+    }
+    if (isCloudConnected) {
+      pill.textContent = "7-Day Cloud Agent";
+      pill.className = "badge badge-ok";
+      sub.textContent = `Project: ${st.default_project || "(auto)"} · ${st.cloud.owner_email || "connected"}`;
+      document.getElementById("cloud-banner-url").textContent = st.cloud.base_url;
+    } else {
+      pill.textContent = "Local ADC ($0)";
+      pill.className = "badge badge-accent";
+      sub.textContent = st.default_project
+        ? `Project: ${st.default_project} (gcloud ADC)`
+        : "Enter a GCP project ID to hunt immediately";
+    }
+    document.getElementById("cloud-connect-card").classList.toggle("hidden", isCloudConnected);
+    document.getElementById("cloud-missions-panel").classList.toggle("hidden", !isCloudConnected);
+    document.getElementById("approvals-local-note").classList.toggle("hidden", isCloudConnected);
+    document.getElementById("approvals-panel").classList.toggle("hidden", !isCloudConnected);
+  } catch (err) {
+    document.getElementById("project-sub").textContent = `Status error: ${err.message}`;
+  }
+}
+
+async function runLiveHunt() {
+  const btn = document.getElementById("btn-hunt");
+  btn.disabled = true;
+  btn.textContent = "Hunting...";
+  showStatus("hunt-status", "");
+  try {
+    const res = await apiPost("/api/hunt", {
+      project_id: document.getElementById("h-project").value.trim(),
+      gpu_type: document.getElementById("h-gpu").value,
+      gpu_count: parseInt(document.getElementById("h-count").value, 10) || 1,
+      geo_constraint: document.getElementById("h-geo").value,
+      consumption_model: document.getElementById("h-model").value,
+      allow_fallback: true,
+      include_capacity_advice: true,
+    });
+    lastHunt = res.result || {};
+    showStatus("hunt-status", lastHunt.diagnosis || "Hunt complete.");
+    renderHuntOptions(lastHunt);
+  } catch (err) {
+    showStatus("hunt-status", err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Hunt Capacity";
+  }
+}
+
+function renderHuntOptions(hunt) {
+  const root = document.getElementById("hunt-results");
+  root.innerHTML = "";
+  const opts = (hunt && hunt.top_options) || [];
+  if (!opts.length) {
+    root.innerHTML = `<div class="card muted">No zones matched. Try switching to Tab 2 (7-Day Hunts) to watch continuously in the background.</div>`;
+    return;
+  }
+  opts.slice(0, 6).forEach((opt) => {
+    const card = document.createElement("div");
+    card.className = "option-card";
+    const spotTxt = opt.spot_obtainability != null ? ` · Spot ${Math.round(opt.spot_obtainability * 100)}%` : "";
+    const ready = String(opt.approval_type || "").startsWith("Self-Service");
+    card.innerHTML = `
+      <div class="option-head">
+        <div>
+          <strong>${esc(opt.zone)}</strong>
+          <span class="badge ${ready ? "badge-ok" : "badge-warn"}">${esc(opt.consumption_path)}</span>
+        </div>
+        <strong>$${esc(opt.est_hourly_usd)}/hr</strong>
+      </div>
+      <div class="muted" style="margin-top:4px;">
+        ${esc(opt.total_gpus)}x ${esc(opt.gpu_display)} (${esc(opt.vm_count || 1)}x <span class="mono">${esc(opt.machine_type)}</span>) · Score ${esc(opt.score)}${esc(spotTxt)}
+      </div>
+      <div class="muted">
+        Free Quota — OD: ${esc(opt.quota_od_free)} / Spot: ${esc(opt.quota_spot_free)} · 48h stockouts: ${esc(opt.recent_stockouts_48h || 0)}
+      </div>
+      <div class="row-actions"></div>
+    `;
+    const actions = card.querySelector(".row-actions");
+
+    const btnPatch = document.createElement("button");
+    btnPatch.type = "button";
+    btnPatch.className = "btn btn-sm";
+    btnPatch.textContent = "Patch My Repo →";
+    btnPatch.addEventListener("click", () => sendPatchPrompt(opt));
+    actions.appendChild(btnPatch);
+
+    if (isCloudConnected) {
+      const btnPropose = document.createElement("button");
+      btnPropose.type = "button";
+      btnPropose.className = "btn btn-sm btn-secondary";
+      btnPropose.textContent = "Propose ($0)";
+      btnPropose.addEventListener("click", () => quickPropose(opt, btnPropose));
+      actions.appendChild(btnPropose);
+    }
+
+    const btnWatch = document.createElement("button");
+    btnWatch.type = "button";
+    btnWatch.className = "btn btn-sm btn-secondary";
+    btnWatch.textContent = "Watch 7d";
+    btnWatch.addEventListener("click", () => {
+      document.getElementById("m-gpu").value = opt.gpu_type;
+      document.getElementById("m-count").value = opt.total_gpus || 1;
+      switchTab("missions", document.getElementById("tbtn-missions"));
+    });
+    actions.appendChild(btnWatch);
+
+    root.appendChild(card);
+  });
+}
+
+async function sendPatchPrompt(opt) {
+  const prompt =
+    `Using the Capacity Hunter skill, inspect my open workspace (Terraform *.tf, GKE YAML, SkyPilot/Ray configs, or launch scripts) ` +
+    `and propose a clean diff to use this verified available GCP GPU option:\n` +
+    `- Zone: ${opt.zone} (Region: ${opt.region})\n` +
+    `- Machine Shape: ${opt.vm_count || 1}x ${opt.machine_type} (${opt.total_gpus}x ${opt.gpu_type})\n` +
+    `- Consumption Path: ${opt.consumption_path} (~$${opt.est_hourly_usd}/hr, OD quota free: ${opt.quota_od_free}, Spot quota free: ${opt.quota_spot_free})\n` +
+    `Do not run terraform apply or create live billable resources without my explicit approval.`;
+  try {
+    await window.sidecar.agent.sendMessage(prompt);
+    showStatus("hunt-status", `Sent IaC patch request for ${opt.zone} (${opt.machine_type}) to Antigravity chat!`);
+  } catch (err) {
+    showStatus("hunt-status", `Could not message agent (${err.message}). Copy this zone: ${opt.zone} / ${opt.machine_type}`, true);
+  }
+}
+
+async function quickPropose(opt, btn) {
+  btn.disabled = true;
+  btn.textContent = "Saving...";
+  try {
+    const model = opt.consumption_path === "SPOT" ? "SPOT"
+      : (opt.consumption_path === "ON_DEMAND" ? "ON_DEMAND" : "DWS_FLEX_START");
+    await apiPost("/api/requests/propose", {
+      project_id: lastHunt ? lastHunt.project_id : "",
+      zone: opt.zone,
+      gpu_type: opt.gpu_type,
+      gpu_count: opt.total_gpus || 1,
+      provisioning_model: model,
+      resource_kind: "VM_INSTANCE",
+    });
+    showStatus("hunt-status", `Created $0 proposal for ${opt.zone}! Open Tab 3 (Approvals) to accept.`);
+  } catch (err) {
+    showStatus("hunt-status", err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Propose ($0)";
+  }
+}
+
+async function connectCloud() {
+  const btn = document.getElementById("btn-connect");
+  btn.disabled = true;
+  btn.textContent = "Connecting...";
+  showStatus("connect-status", "");
+  try {
+    await apiPost("/api/cloud/connect", {
+      base_url: document.getElementById("c-url").value.trim(),
+      auth_type: document.getElementById("c-auth").value,
+      owner_email: document.getElementById("c-email").value.trim(),
+      access_code: document.getElementById("c-code").value.trim(),
+    });
+    await refreshAll();
+  } catch (err) {
+    showStatus("connect-status", err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Connect Cloud Agent";
+  }
+}
+
+async function disconnectCloud() {
+  await apiPost("/api/cloud/disconnect");
+  await refreshAll();
+}
+
+async function askAgentToDeploy() {
+  const proj = document.getElementById("h-project").value.trim();
+  const hint = proj ? ` into GCP project '${proj}'` : "";
+  try {
+    await window.sidecar.agent.sendMessage(
+      `Help me deploy the Capacity Hunter v2 7-day background agent (./deploy.sh)${hint}, then give me the Web Dashboard URL and Connector Access Code so I can paste them into the Capacity Hunter Side-Pane.`
+    );
+    showStatus("connect-status", "Sent deployment request to Antigravity chat!");
+  } catch (err) {
+    showStatus("connect-status", `Run ./deploy.sh in your terminal or Cloud Shell (${err.message}).`, true);
+  }
+}
+
+async function saveWebhook() {
+  showStatus("webhook-status", "");
+  try {
+    const res = await apiPost("/api/notifications/webhook", {
+      webhook_url: document.getElementById("w-url").value.trim(),
+      channel: "auto",
+      send_test: true,
+    });
+    document.getElementById("w-url").value = "";
+    const td = (res.result && res.result.test_delivery) || {};
+    showStatus("webhook-status", td.status === "SENT" ? "Connected & test bot card sent!" : "Webhook saved.");
+    loadMissions();
+  } catch (err) {
+    showStatus("webhook-status", err.message, true);
+  }
+}
+
+async function startMission() {
+  const btn = document.getElementById("btn-start-m");
+  btn.disabled = true;
+  btn.textContent = "Starting...";
+  showStatus("mission-status", "");
+  try {
+    const res = await apiPost("/api/missions/start", {
+      gpu_type: document.getElementById("m-gpu").value,
+      gpu_count: parseInt(document.getElementById("m-count").value, 10) || 1,
+      geo_constraint: document.getElementById("m-geo").value,
+      duration_days: parseInt(document.getElementById("m-days").value, 10) || 7,
+      action_mode: document.getElementById("m-mode").value,
+    });
+    const m = res.result && res.result.mission;
+    showStatus("mission-status", m ? `${m.status}: ${m.last_summary}` : "Background hunt started!");
+    loadMissions();
+  } catch (err) {
+    showStatus("mission-status", err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Start Background Hunt";
+  }
+}
+
+async function loadMissions() {
+  const root = document.getElementById("missions-list");
+  try {
+    const data = await apiPost("/api/missions/list");
+    const ch = data.notification_channels || {};
+    const parts = [];
+    if (ch.slack && ch.slack.configured) parts.push("Slack Connected");
+    if (ch.google_chat && ch.google_chat.configured) parts.push("Google Chat Connected");
+    document.getElementById("chat-bot-detail").textContent = parts.length
+      ? `Bot Alerts: ${parts.join(" · ")}`
+      : "Paste a Slack or Google Chat webhook below to receive instant bot alerts.";
+
+    const missions = data.missions || [];
+    if (!missions.length) {
+      root.textContent = "No background hunts yet.";
+      return;
+    }
+    root.innerHTML = "";
+    missions.forEach((m) => {
+      const card = document.createElement("div");
+      card.className = "option-card";
+      card.innerHTML = `
+        <div class="option-head">
+          <strong>${esc(m.gpu_count)}x ${esc(m.gpu_type)} (${esc(m.geo_constraint)})</strong>
+          <span class="badge">${esc(m.status)}</span>
+        </div>
+        <div class="muted" style="margin-top:3px;">${esc(m.last_summary || "")}</div>
+        <div class="muted">${esc(m.attempt_count || 0)} check(s) · ${esc(m.action_mode)}</div>
+        <div class="row-actions"></div>
+      `;
+      const actions = card.querySelector(".row-actions");
+      if (m.status === "ACTIVE") {
+        const b1 = document.createElement("button");
+        b1.className = "btn btn-sm btn-secondary";
+        b1.textContent = "Check Now";
+        b1.onclick = async () => { await apiPost("/api/missions/run-now", { mission_id: m.mission_id }); loadMissions(); };
+        actions.appendChild(b1);
+        const b2 = document.createElement("button");
+        b2.className = "btn btn-sm btn-secondary";
+        b2.textContent = "Pause";
+        b2.onclick = async () => { await apiPost("/api/missions/action", { mission_id: m.mission_id, action: "PAUSE" }); loadMissions(); };
+        actions.appendChild(b2);
+      } else if (m.status === "PAUSED" || m.status === "MATCH_FOUND") {
+        const bRes = document.createElement("button");
+        bRes.className = "btn btn-sm";
+        bRes.textContent = "Resume";
+        bRes.onclick = async () => { await apiPost("/api/missions/action", { mission_id: m.mission_id, action: "RESUME" }); loadMissions(); };
+        actions.appendChild(bRes);
+      }
+      const bDel = document.createElement("button");
+      bDel.className = "btn btn-sm btn-danger";
+      bDel.textContent = "Delete";
+      bDel.onclick = async () => { await apiPost("/api/missions/delete", { mission_id: m.mission_id }); loadMissions(); };
+      actions.appendChild(bDel);
+      root.appendChild(card);
+    });
+  } catch (err) {
+    root.textContent = `Error: ${err.message}`;
+  }
+}
+
+async function loadRequests() {
+  const root = document.getElementById("requests-list");
+  try {
+    const data = await apiPost("/api/requests/list");
+    const burn = Number((data.summary && data.summary.live_hourly_usd) || 0);
+    document.getElementById("burn-pill").textContent = `$${burn.toFixed(2)}/hr live`;
+    const reqs = data.requests || [];
+    if (!reqs.length) {
+      root.textContent = "No proposals yet.";
+      return;
+    }
+    root.innerHTML = "";
+    reqs.forEach((r) => {
+      const card = document.createElement("div");
+      card.className = "option-card";
+      const isLive = r.status === "PROVISIONED" || r.status === "PROVISIONING";
+      card.innerHTML = `
+        <div class="option-head">
+          <strong>${esc(r.gcp_resource_name || r.request_id)}</strong>
+          <span class="badge ${r.status === "PROVISIONED" ? "badge-ok" : "badge-warn"}">${esc(r.status)}</span>
+        </div>
+        <div class="muted">${esc(r.gpu_count)}x ${esc(r.gpu_type)} · ${esc(r.zone)} · ~$${esc(r.est_hourly_usd)}/hr</div>
+        <div class="row-actions"></div>
+      `;
+      const actions = card.querySelector(".row-actions");
+      if (r.status === "AWAITING_APPROVAL") {
+        const bAcc = document.createElement("button");
+        bAcc.className = "btn btn-sm";
+        bAcc.textContent = "Accept";
+        bAcc.onclick = async () => {
+          if (!confirm(`Confirm LIVE GCP provisioning (~$${r.est_hourly_usd}/hr in ${r.zone})?`)) return;
+          await apiPost("/api/requests/approve", { request_id: r.request_id });
+          loadRequests();
+        };
+        actions.appendChild(bAcc);
+        const bDec = document.createElement("button");
+        bDec.className = "btn btn-sm btn-secondary";
+        bDec.textContent = "Decline";
+        bDec.onclick = async () => { await apiPost("/api/requests/decline", { request_id: r.request_id, reason: "Declined in Antigravity" }); loadRequests(); };
+        actions.appendChild(bDec);
+      }
+      const bDel = document.createElement("button");
+      bDel.className = "btn btn-sm btn-danger";
+      bDel.textContent = isLive ? "Teardown & Delete" : "Delete";
+      bDel.onclick = async () => {
+        if (isLive && !confirm("Delete the LIVE GCP VM/Reservation and stop billing?")) return;
+        await apiPost("/api/requests/delete", { request_id: r.request_id });
+        loadRequests();
+      };
+      actions.appendChild(bDel);
+      root.appendChild(card);
+    });
+  } catch (err) {
+    root.textContent = `Error: ${err.message}`;
+  }
+}
+
+async function refreshAll() {
+  await loadStatus();
+  if (isCloudConnected) {
+    loadMissions();
+    loadRequests();
+  }
+}
+
+refreshAll();
+</script>
+</body>
+</html>
