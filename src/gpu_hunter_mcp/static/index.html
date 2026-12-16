@@ -343,6 +343,91 @@
     .link-row a:hover, .inline-link:hover { text-decoration: underline; }
     .muted { color: var(--muted); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    .admin-add-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin: 12px 0;
+    }
+    .admin-add-row input {
+      flex: 1 1 240px;
+      max-width: 360px;
+    }
+    .user-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .user-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--subtle);
+      flex-wrap: wrap;
+    }
+    .user-row-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    .inline-status {
+      font-size: 12px;
+      margin-bottom: 10px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: var(--blue-soft);
+      color: var(--blue);
+    }
+    .inline-status.error {
+      background: var(--red-soft);
+      color: var(--red);
+    }
+    .user-row-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .passcode-banner {
+      margin-bottom: 12px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      background: var(--green-soft);
+      border: 1px solid rgba(22, 121, 76, 0.28);
+      color: var(--text);
+      font-size: 12.5px;
+    }
+    .passcode-banner-title {
+      font-weight: 700;
+      color: var(--green);
+      margin-bottom: 4px;
+    }
+    .passcode-code-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+    }
+    .passcode-code-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      user-select: all;
+    }
   </style>
 </head>
 <body>
@@ -353,6 +438,7 @@
         <span class="badge badge-green">v1.0</span>
         <span id="mode-badge" class="badge badge-blue">Read-Only</span>
         <span id="user-badge" class="badge badge-neutral">User: loading...</span>
+        <span id="admin-badge" class="badge badge-green hidden">Admin</span>
       </h1>
       <span class="subtitle">Customer-Hosted GCP GPU Proposals, Approvals &amp; Live Capacity Discovery</span>
     </div>
@@ -372,6 +458,10 @@
         </button>
         <button id="tab-btn-hunt" class="tab-btn" role="tab" aria-selected="false" onclick="switchTab('hunt', this)">
           2. GPU Capacity Hunt
+        </button>
+        <button id="tab-btn-users" class="tab-btn hidden" role="tab" aria-selected="false" onclick="switchTab('users', this)">
+          3. Authorized Users
+          <span id="tab-users-pill" class="tab-count">0</span>
         </button>
       </div>
 
@@ -569,6 +659,46 @@
           </div>
         </div>
       </section>
+
+      <!-- ===================================================================
+           TAB 3 (ADMIN ONLY): AUTHORIZED USERS (FIRESTORE)
+           =================================================================== -->
+      <section id="tab-users" class="hidden" role="tabpanel" aria-labelledby="tab-btn-users">
+        <div id="admin-users-card">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <div>
+              <h3 style="margin:0; font-size:15px;">
+                Authorized Users
+                <span class="badge badge-neutral" id="admin-users-count">0</span>
+                <span class="badge badge-green">Admin Only</span>
+              </h3>
+              <div class="muted" style="font-size:12px; margin-top:4px;" id="admin-users-subtitle">
+                One-click allowlist backed by Firestore (<code>app_config/authorized_users</code>). Each added user gets a unique personal access code (stored as a salted PBKDF2-SHA256 hash) so teammates cannot impersonate each other.
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="loadAllowedUsers()">Refresh Users</button>
+          </div>
+
+          <div class="admin-add-row">
+            <input id="admin-new-email" type="email" placeholder="teammate@company.com" onkeydown="if (event.key === 'Enter') { event.preventDefault(); addAllowedUser(); }" />
+            <button type="button" class="btn" id="btn-add-allowed-user" onclick="addAllowedUser()">+ Add User</button>
+          </div>
+
+          <div id="admin-users-status" class="inline-status hidden"></div>
+          <div id="admin-passcode-banner" class="passcode-banner hidden" role="status" aria-live="polite">
+            <div class="passcode-banner-title" id="admin-passcode-title">Personal Access Code (shown once)</div>
+            <div class="muted" style="font-size:12px;">
+              Share this code privately with <strong class="mono" id="admin-passcode-email"></strong>. Only a salted PBKDF2-SHA256 hash is stored in Firestore — once dismissed, you must rotate to issue a new code.
+            </div>
+            <div class="passcode-code-row">
+              <code class="passcode-code-box" id="admin-passcode-value"></code>
+              <button type="button" class="btn btn-sm" id="btn-copy-passcode" onclick="copyGeneratedPasscode()">Copy Code</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="dismissGeneratedPasscode()">Dismiss</button>
+            </div>
+          </div>
+          <div id="admin-users-list" class="user-list"></div>
+        </div>
+      </section>
     </div>
   </main>
 
@@ -621,8 +751,12 @@ function gcpConsoleResourceUrl(r) {
 }
 
 function switchTab(name, btn) {
-  ["approvals", "hunt"].forEach(t => document.getElementById("tab-" + t).classList.add("hidden"));
-  document.getElementById("tab-" + name).classList.remove("hidden");
+  ["approvals", "hunt", "users"].forEach(t => {
+    const el = document.getElementById("tab-" + t);
+    if (el) el.classList.add("hidden");
+  });
+  const target = document.getElementById("tab-" + name);
+  if (target) target.classList.remove("hidden");
   document.querySelectorAll(".tab-btn").forEach(b => {
     b.classList.remove("active");
     b.setAttribute("aria-selected", "false");
@@ -630,6 +764,7 @@ function switchTab(name, btn) {
   btn.classList.add("active");
   btn.setAttribute("aria-selected", "true");
   if (name === "approvals") loadHistory();
+  if (name === "users") loadAllowedUsers();
 }
 
 function updateSummaryKpis(summary, huntsCount) {
@@ -1129,10 +1264,293 @@ document.getElementById("req-search").addEventListener("input", e => {
   renderRequestsTable();
 });
 
+let authModeGlobal = "iam";
+
+function showAdminUsersStatus(msg, isError = false) {
+  const box = document.getElementById("admin-users-status");
+  if (!msg) {
+    box.classList.add("hidden");
+    box.textContent = "";
+    box.classList.remove("error");
+    return;
+  }
+  box.textContent = msg;
+  box.classList.toggle("error", Boolean(isError));
+  box.classList.remove("hidden");
+}
+
+let lastGeneratedPasscode = "";
+let lastGeneratedPasscodeEmail = "";
+
+function showGeneratedPasscodeBanner(email, code, isRotation = false) {
+  lastGeneratedPasscode = String(code || "");
+  lastGeneratedPasscodeEmail = String(email || "");
+  const banner = document.getElementById("admin-passcode-banner");
+  if (!banner || !lastGeneratedPasscode) return;
+  const titleEl = document.getElementById("admin-passcode-title");
+  const emailEl = document.getElementById("admin-passcode-email");
+  const valEl = document.getElementById("admin-passcode-value");
+  const copyBtn = document.getElementById("btn-copy-passcode");
+  titleEl.textContent = isRotation
+    ? "New Personal Access Code Issued (previous code immediately revoked)"
+    : "Personal Access Code Generated (shown once)";
+  emailEl.textContent = lastGeneratedPasscodeEmail;
+  valEl.textContent = lastGeneratedPasscode;
+  copyBtn.textContent = "Copy Code";
+  banner.classList.remove("hidden");
+}
+
+function dismissGeneratedPasscode() {
+  lastGeneratedPasscode = "";
+  lastGeneratedPasscodeEmail = "";
+  const banner = document.getElementById("admin-passcode-banner");
+  const valEl = document.getElementById("admin-passcode-value");
+  if (valEl) valEl.textContent = "";
+  if (banner) banner.classList.add("hidden");
+}
+
+async function copyGeneratedPasscode() {
+  if (!lastGeneratedPasscode) return;
+  const copyBtn = document.getElementById("btn-copy-passcode");
+  try {
+    await navigator.clipboard.writeText(lastGeneratedPasscode);
+    copyBtn.textContent = "Copied!";
+    setTimeout(() => { if (copyBtn) copyBtn.textContent = "Copy Code"; }, 1800);
+  } catch (_) {
+    const valEl = document.getElementById("admin-passcode-value");
+    if (valEl && window.getSelection) {
+      const range = document.createRange();
+      range.selectNodeContents(valEl);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    copyBtn.textContent = "Selected — Press Ctrl+C";
+  }
+}
+
+function renderAllowedUsers(payload) {
+  const listEl = document.getElementById("admin-users-list");
+  const countEl = document.getElementById("admin-users-count");
+  const subtitleEl = document.getElementById("admin-users-subtitle");
+  const users = Array.isArray(payload && payload.users) ? payload.users : [];
+  const domains = Array.isArray(payload && payload.allowed_domains) ? payload.allowed_domains : [];
+  const passcodeMode = Boolean(payload && payload.passcode_mode);
+
+  countEl.textContent = String(users.length);
+  const tabPill = document.getElementById("tab-users-pill");
+  if (tabPill) tabPill.textContent = String(users.length);
+  const parts = [
+    "One-click allowlist backed by Firestore (<code>app_config/authorized_users</code>).",
+  ];
+  if (passcodeMode) {
+    parts.push("Each added user gets a unique personal access code (salted PBKDF2-SHA256 hash) so teammates cannot impersonate each other.");
+  }
+  if (domains.length) {
+    parts.push(`Restricted to domain(s): <code>${escapeHtml(domains.join(", "))}</code>.`);
+  }
+  if (authModeGlobal === "iam") {
+    parts.push("In Private IAM mode, GCP <code>roles/run.invoker</code> IAM bindings also apply.");
+  }
+  subtitleEl.innerHTML = parts.join(" ");
+
+  listEl.innerHTML = "";
+  if (!users.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.style.fontSize = "12.5px";
+    empty.textContent = domains.length
+      ? `No explicit per-email list is active — any user in @${domains.join(", @")} can sign in until you add specific emails.`
+      : "No authorized emails configured yet. Add an email above.";
+    listEl.appendChild(empty);
+    return;
+  }
+
+  users.forEach(u => {
+    const row = document.createElement("div");
+    row.className = "user-row";
+
+    const meta = document.createElement("div");
+    meta.className = "user-row-meta";
+    const emailSpan = document.createElement("strong");
+    emailSpan.className = "mono";
+    emailSpan.textContent = u.email;
+    meta.appendChild(emailSpan);
+
+    if (u.is_admin) {
+      const admBadge = document.createElement("span");
+      admBadge.className = "badge badge-blue";
+      admBadge.textContent = "Deployer / Admin";
+      meta.appendChild(admBadge);
+    }
+
+    const srcBadge = document.createElement("span");
+    srcBadge.className = u.source === "Added in Dashboard" ? "badge badge-green" : "badge badge-neutral";
+    srcBadge.textContent = u.source || "Deploy Config";
+    meta.appendChild(srcBadge);
+
+    if (passcodeMode) {
+      const credBadge = document.createElement("span");
+      if (u.has_personal_code) {
+        credBadge.className = "badge badge-green";
+        credBadge.textContent = "Personal Code";
+      } else if (u.is_admin) {
+        credBadge.className = "badge badge-blue";
+        credBadge.textContent = "Deployer Code";
+      } else {
+        credBadge.className = "badge badge-amber";
+        credBadge.textContent = "Shared Deploy Code";
+      }
+      meta.appendChild(credBadge);
+    }
+
+    row.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "user-row-actions";
+
+    if (passcodeMode) {
+      const rotBtn = document.createElement("button");
+      rotBtn.type = "button";
+      rotBtn.className = "btn btn-sm btn-secondary";
+      rotBtn.textContent = u.has_personal_code
+        ? "Rotate Code"
+        : (u.is_admin ? "Set Personal Code" : "Issue Personal Code");
+      rotBtn.addEventListener("click", () => rotateUserCode(u.email, rotBtn));
+      actions.appendChild(rotBtn);
+    }
+
+    if (u.removable) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm btn-danger";
+      btn.textContent = "Remove";
+      btn.addEventListener("click", () => removeAllowedUser(u.email, btn));
+      actions.appendChild(btn);
+    } else {
+      const protectedSpan = document.createElement("span");
+      protectedSpan.className = "muted";
+      protectedSpan.style.fontSize = "11.5px";
+      protectedSpan.textContent = "Protected";
+      actions.appendChild(protectedSpan);
+    }
+
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  });
+}
+
+async function loadAllowedUsers() {
+  showAdminUsersStatus("");
+  const listEl = document.getElementById("admin-users-list");
+  try {
+    const res = await fetch("/api/admin/allowed-users");
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showAdminUsersStatus(data.detail || `Failed to load authorized users (HTTP ${res.status})`, true);
+      return;
+    }
+    renderAllowedUsers(data);
+  } catch (err) {
+    listEl.innerHTML = "";
+    showAdminUsersStatus(`Could not load authorized users: ${err.message || err}`, true);
+  }
+}
+
+async function addAllowedUser() {
+  const input = document.getElementById("admin-new-email");
+  const btn = document.getElementById("btn-add-allowed-user");
+  const email = String(input.value || "").trim().toLowerCase();
+  if (!email || !email.includes("@")) {
+    showAdminUsersStatus("Please enter a valid email address.", true);
+    input.focus();
+    return;
+  }
+  btn.disabled = true;
+  showAdminUsersStatus("");
+  try {
+    const res = await fetch("/api/admin/allowed-users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showAdminUsersStatus(data.detail || `Failed to add user (HTTP ${res.status})`, true);
+      return;
+    }
+    input.value = "";
+    renderAllowedUsers(data);
+    if (data.generated_passcode) {
+      showGeneratedPasscodeBanner(data.added, data.generated_passcode, false);
+      showAdminUsersStatus(`Authorized ${data.added} with a unique personal access code. Share it privately above.`);
+    } else {
+      showAdminUsersStatus(`Authorized ${data.added}. They can now sign in with Corporate SSO.`);
+    }
+  } catch (err) {
+    showAdminUsersStatus(`Failed to add user: ${err.message || err}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function rotateUserCode(email, btnEl) {
+  if (btnEl) btnEl.disabled = true;
+  showAdminUsersStatus("");
+  try {
+    const res = await fetch("/api/admin/allowed-users/rotate-code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showAdminUsersStatus(data.detail || `Failed to issue personal code (HTTP ${res.status})`, true);
+      if (btnEl) btnEl.disabled = false;
+      return;
+    }
+    renderAllowedUsers(data);
+    if (data.generated_passcode) {
+      showGeneratedPasscodeBanner(data.email || email, data.generated_passcode, true);
+    }
+    showAdminUsersStatus(`Issued a new personal access code for ${data.email || email}. Any previous code is no longer valid for this account.`);
+  } catch (err) {
+    showAdminUsersStatus(`Failed to issue personal code: ${err.message || err}`, true);
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
+async function removeAllowedUser(email, btnEl) {
+  if (btnEl) btnEl.disabled = true;
+  showAdminUsersStatus("");
+  try {
+    const res = await fetch("/api/admin/allowed-users/remove", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showAdminUsersStatus(data.detail || `Failed to remove user (HTTP ${res.status})`, true);
+      if (btnEl) btnEl.disabled = false;
+      return;
+    }
+    if (lastGeneratedPasscodeEmail === String(email || "").toLowerCase()) {
+      dismissGeneratedPasscode();
+    }
+    renderAllowedUsers(data);
+    showAdminUsersStatus(`Removed ${data.removed}. Their Web UI, personal access code & OAuth access have been revoked.`);
+  } catch (err) {
+    showAdminUsersStatus(`Failed to remove user: ${err.message || err}`, true);
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
 (async function initDashboard() {
   try {
     const res = await fetch("/api/me");
     const data = await res.json();
+    authModeGlobal = data.auth_mode || "iam";
     document.getElementById("user-badge").textContent = `User: ${data.email}`;
     liveProvisioningEnabled = Boolean(data.live_provisioning_enabled);
     const modeBadge = document.getElementById("mode-badge");
@@ -1146,6 +1564,11 @@ document.getElementById("req-search").addEventListener("input", e => {
     }
     if (data.default_project) {
       document.getElementById("f-project").value = data.default_project;
+    }
+    if (data.is_admin) {
+      document.getElementById("admin-badge").classList.remove("hidden");
+      document.getElementById("tab-btn-users").classList.remove("hidden");
+      loadAllowedUsers();
     }
   } catch (_) {}
   loadHistory();

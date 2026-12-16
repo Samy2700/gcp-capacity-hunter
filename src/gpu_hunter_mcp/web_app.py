@@ -17,18 +17,29 @@ from gpu_hunter_mcp.mcp_server import get_firestore_store, is_chat_approval_allo
 from gpu_hunter_mcp.oauth_provider import (
     SESSION_COOKIE_NAME,
     create_oauth_router,
+    generate_user_passcode,
+    get_admin_emails,
+    get_allowed_domains,
+    get_allowed_emails,
+    get_env_allowed_emails,
     get_external_base_url,
     get_internal_bridge_secret,
+    get_oauth_passcode,
+    get_oauth_store,
     get_trusted_gateway_sa_email,
+    hash_user_passcode,
+    is_admin_email,
     is_email_allowed,
     is_oauth_mode,
     is_oidc_sso_configured,
+    is_valid_email,
     verify_bearer_token,
     verify_session_cookie_value,
     verify_trusted_gateway_token,
 )
 from gpu_hunter_mcp.provisioner import sync_gcp_operation_status
 from gpu_hunter_mcp.schemas import (
+    AllowedUserInput,
     CalendarCheckRequest,
     DeclineRequestInput,
     HuntRequest,
@@ -243,8 +254,10 @@ async def healthz() -> dict[str, str]:
 
 @app.get("/api/me")
 async def api_me(request: Request) -> dict[str, Any]:
+    user_email = resolve_user_email(request)
     return {
-        "email": resolve_user_email(request),
+        "email": user_email,
+        "is_admin": is_admin_email(user_email),
         "default_project": os.getenv("GOOGLE_CLOUD_PROJECT", ""),
         "auth_mode": "oauth" if is_oauth_mode() else "iam",
         "sso_enabled": is_oidc_sso_configured(),
@@ -256,6 +269,130 @@ async def api_me(request: Request) -> dict[str, Any]:
             else ("direct_oauth" if is_oauth_mode() else "iam")
         ),
     }
+
+
+def _require_admin(request: Request) -> str:
+    caller = resolve_user_email(request)
+    if not is_admin_email(caller):
+        raise HTTPException(
+            status_code=403,
+            detail="Admin privileges required. Only the deployer/admin account can manage authorized users.",
+        )
+    return caller
+
+
+def _build_allowed_users_payload() -> dict[str, Any]:
+    env_emails = get_env_allowed_emails()
+    admin_emails = get_admin_emails()
+    cfg = get_oauth_store().get_allowed_users_config()
+    added_emails = {str(e).strip().lower() for e in (cfg.get("added_emails") or []) if str(e).strip()}
+    revoked_emails = {str(e).strip().lower() for e in (cfg.get("revoked_emails") or []) if str(e).strip()}
+    user_passcodes = cfg.get("user_passcodes") or {}
+    effective = sorted((env_emails - revoked_emails) | added_emails)
+
+    users: list[dict[str, Any]] = []
+    for email in effective:
+        is_adm = email in admin_emails
+        source = "Added in Dashboard" if email in added_emails and email not in env_emails else "Deploy Config"
+        pw_entry = user_passcodes.get(email) if isinstance(user_passcodes, dict) else None
+        has_personal = bool(isinstance(pw_entry, dict) and pw_entry.get("hash"))
+        users.append({
+            "email": email,
+            "is_admin": is_adm,
+            "removable": not is_adm,
+            "source": source,
+            "has_personal_code": has_personal,
+            "passcode_updated_at": pw_entry.get("updated_at") if has_personal else None,
+        })
+
+    return {
+        "users": users,
+        "passcode_mode": bool(get_oauth_passcode()),
+        "allowed_domains": sorted(get_allowed_domains()),
+        "updated_at": cfg.get("updated_at"),
+        "updated_by": cfg.get("updated_by"),
+    }
+
+
+@app.get("/api/admin/allowed-users")
+async def api_list_allowed_users(request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    try:
+        return _build_allowed_users_payload()
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load authorized users: {format_exception_chain(exc)}") from exc
+
+
+@app.post("/api/admin/allowed-users")
+async def api_add_allowed_user(req: AllowedUserInput, request: Request) -> JSONResponse:
+    caller = _require_admin(request)
+    target = req.email.strip().lower()
+    if not is_valid_email(target):
+        raise HTTPException(status_code=400, detail=f"Invalid email address: '{req.email.strip()}'.")
+    allowed_domains = get_allowed_domains()
+    if allowed_domains:
+        domain = target.rsplit("@", 1)[-1]
+        if domain not in allowed_domains:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Domain '@{domain}' is blocked by OIDC_ALLOWED_DOMAINS ({', '.join(sorted(allowed_domains))}).",
+            )
+    try:
+        raw_passcode: str | None = None
+        pw_hash: str | None = None
+        if get_oauth_passcode():
+            raw_passcode = generate_user_passcode()
+            pw_hash = hash_user_passcode(raw_passcode)
+        get_oauth_store().add_allowed_email(target, actor_email=caller, passcode_hash=pw_hash)
+        payload: dict[str, Any] = {"added": target, **_build_allowed_users_payload()}
+        if raw_passcode:
+            payload["generated_passcode"] = raw_passcode
+        return JSONResponse(status_code=200, content=payload, headers={"Cache-Control": "no-store"})
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to add user: {format_exception_chain(exc)}") from exc
+
+
+@app.post("/api/admin/allowed-users/rotate-code")
+async def api_rotate_allowed_user_code(req: AllowedUserInput, request: Request) -> JSONResponse:
+    caller = _require_admin(request)
+    target = req.email.strip().lower()
+    if not is_valid_email(target):
+        raise HTTPException(status_code=400, detail=f"Invalid email address: '{req.email.strip()}'.")
+    if not get_oauth_passcode():
+        raise HTTPException(
+            status_code=400,
+            detail="Passcode sign-in is disabled on this server (Corporate SSO only).",
+        )
+    if target not in get_allowed_emails():
+        raise HTTPException(status_code=404, detail=f"User '{target}' is not currently in the authorized users list.")
+    try:
+        raw_passcode = generate_user_passcode()
+        pw_hash = hash_user_passcode(raw_passcode)
+        get_oauth_store().set_user_passcode_hash(target, pw_hash, actor_email=caller)
+        payload: dict[str, Any] = {
+            "email": target,
+            "generated_passcode": raw_passcode,
+            **_build_allowed_users_payload(),
+        }
+        return JSONResponse(status_code=200, content=payload, headers={"Cache-Control": "no-store"})
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to rotate user access code: {format_exception_chain(exc)}") from exc
+
+
+@app.post("/api/admin/allowed-users/remove")
+async def api_remove_allowed_user(req: AllowedUserInput, request: Request) -> dict[str, Any]:
+    caller = _require_admin(request)
+    target = req.email.strip().lower()
+    if not is_valid_email(target):
+        raise HTTPException(status_code=400, detail=f"Invalid email address: '{req.email.strip()}'.")
+    if is_admin_email(target):
+        raise HTTPException(status_code=400, detail=f"Cannot remove the deployer/admin account '{target}'.")
+    try:
+        in_env = target in get_env_allowed_emails()
+        get_oauth_store().remove_allowed_email(target, actor_email=caller, in_env=in_env)
+        return {"removed": target, **_build_allowed_users_payload()}
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to remove user: {format_exception_chain(exc)}") from exc
 
 
 @app.post("/api/hunt")

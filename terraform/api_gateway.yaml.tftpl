@@ -201,6 +201,51 @@ paths:
       responses:
         "200":
           description: OK
+  /api/admin/allowed-users:
+    get:
+      summary: List Authorized Users (Admin)
+      operationId: apiAdminAllowedUsersList
+      responses:
+        "200":
+          description: OK
+    post:
+      summary: Add Authorized User (Admin)
+      operationId: apiAdminAllowedUsersAdd
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiAdminAllowedUsersOptions
+      responses:
+        "200":
+          description: OK
+  /api/admin/allowed-users/remove:
+    post:
+      summary: Remove Authorized User (Admin)
+      operationId: apiAdminAllowedUsersRemove
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiAdminAllowedUsersRemoveOptions
+      responses:
+        "200":
+          description: OK
+  /api/admin/allowed-users/rotate-code:
+    post:
+      summary: Issue or Rotate Per-User Access Code (Admin)
+      operationId: apiAdminAllowedUsersRotateCode
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiAdminAllowedUsersRotateCodeOptions
+      responses:
+        "200":
+          description: OK
   /api/hunt:
     post:
       summary: Run GPU Capacity Hunt

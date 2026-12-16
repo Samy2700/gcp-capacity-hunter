@@ -22,13 +22,13 @@ import httpx
 import jwt
 
 SESSION_COOKIE_NAME = "gpu_hunter_session"
-ACCESS_TOKEN_TTL_SECONDS = 3600
+ACCESS_TOKEN_TTL_SECONDS = 24 * 3600
 REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 AUTH_CODE_TTL_SECONDS = 300
 SSO_STATE_TTL_SECONDS = 600
 CSRF_TTL_SECONDS = 900
 SESSION_TTL_SECONDS = 24 * 3600
-CIMD_CACHE_TTL_SECONDS = 3600
+CIMD_CACHE_TTL_SECONDS = 24 * 3600
 CIMD_MAX_BYTES = 32 * 1024
 OIDC_DISCOVERY_CACHE_TTL_SECONDS = 3600
 
@@ -43,6 +43,8 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _oauth_store: "OAuthStore | None" = None
 _oidc_discovery_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _gateway_token_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_ALLOWED_EMAILS_CACHE_TTL_SECONDS = 5
+_allowed_emails_cache: tuple[float, tuple[str, str], dict[str, Any]] | None = None
 
 
 def is_oauth_mode() -> bool:
@@ -83,9 +85,127 @@ def is_any_connector_auth_configured() -> bool:
     return is_oidc_sso_configured() or bool(get_oauth_passcode())
 
 
-def get_allowed_emails() -> set[str]:
+def get_env_allowed_emails() -> set[str]:
     raw = os.getenv("MCP_ALLOWED_EMAILS", "")
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def get_admin_emails() -> set[str]:
+    explicit = {item.strip().lower() for item in os.getenv("MCP_ADMIN_EMAILS", "").split(",") if item.strip()}
+    if explicit:
+        return explicit
+    default_u = os.getenv("DEFAULT_USER_EMAIL", "").strip().lower()
+    if default_u:
+        return {default_u}
+    if not is_oauth_mode():
+        return {"developer@local"}
+    return set()
+
+
+def is_admin_email(email: str) -> bool:
+    normalized = (email or "").strip().lower()
+    return bool(normalized and normalized in get_admin_emails())
+
+
+def _get_allowed_users_overrides() -> dict[str, Any]:
+    global _allowed_emails_cache
+    store = _oauth_store
+    if store is None:
+        if not (os.getenv("FIRESTORE_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT")):
+            return {"added_emails": [], "revoked_emails": []}
+        try:
+            store = get_oauth_store()
+        except Exception:
+            return {"added_emails": [], "revoked_emails": []}
+
+    if store.use_memory:
+        return store.get_allowed_users_config()
+
+    now = time.time()
+    cache_env_key = (os.getenv("MCP_ALLOWED_EMAILS", ""), os.getenv("FIRESTORE_DATABASE", ""))
+    if _allowed_emails_cache and _allowed_emails_cache[0] > now and _allowed_emails_cache[1] == cache_env_key:
+        return _allowed_emails_cache[2]
+
+    try:
+        cfg = store.get_allowed_users_config()
+        _allowed_emails_cache = (now + _ALLOWED_EMAILS_CACHE_TTL_SECONDS, cache_env_key, cfg)
+        return cfg
+    except Exception:
+        if _allowed_emails_cache and _allowed_emails_cache[1] == cache_env_key:
+            return _allowed_emails_cache[2]
+        return {"added_emails": [], "revoked_emails": []}
+
+
+def get_allowed_emails() -> set[str]:
+    env_emails = get_env_allowed_emails()
+    overrides = _get_allowed_users_overrides()
+    added = {str(e).strip().lower() for e in (overrides.get("added_emails") or []) if str(e).strip()}
+    revoked = {str(e).strip().lower() for e in (overrides.get("revoked_emails") or []) if str(e).strip()}
+    return (env_emails - revoked) | added
+
+
+PASSCODE_PBKDF2_ITERATIONS = 200_000
+
+
+def generate_user_passcode() -> str:
+    return secrets.token_urlsafe(18)
+
+
+def hash_user_passcode(passcode: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", passcode.encode("utf-8"), salt, PASSCODE_PBKDF2_ITERATIONS)
+    salt_b64 = base64.urlsafe_b64encode(salt).decode("ascii")
+    dk_b64 = base64.urlsafe_b64encode(dk).decode("ascii")
+    return f"pbkdf2_sha256${PASSCODE_PBKDF2_ITERATIONS}${salt_b64}${dk_b64}"
+
+
+def verify_passcode_hash(passcode: str, encoded_hash: str) -> bool:
+    if not passcode or not encoded_hash:
+        return False
+    try:
+        algo, iter_str, salt_b64, dk_b64 = encoded_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        iterations = int(iter_str)
+        if iterations < 10_000 or iterations > 2_000_000:
+            return False
+        salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
+        expected_dk = base64.urlsafe_b64decode(dk_b64.encode("ascii"))
+        computed_dk = hashlib.pbkdf2_hmac("sha256", passcode.encode("utf-8"), salt, iterations)
+        return hmac.compare_digest(computed_dk, expected_dk)
+    except Exception:
+        return False
+
+
+def has_personal_passcode(email: str) -> bool:
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return False
+    overrides = _get_allowed_users_overrides()
+    entry = (overrides.get("user_passcodes") or {}).get(normalized)
+    return bool(isinstance(entry, dict) and entry.get("hash"))
+
+
+def verify_user_passcode(email: str, passcode: str) -> bool:
+    """
+    Verifies a user's Connector Access Code.
+    If the email has a per-user PBKDF2-SHA256 hash stored in Firestore, ONLY that user's
+    personal code is accepted (preventing impersonation via the deployer's shared code
+    or via another teammate's code). Otherwise falls back to MCP_OAUTH_PASSCODE.
+    """
+    if not passcode:
+        return False
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return False
+
+    overrides = _get_allowed_users_overrides()
+    entry = (overrides.get("user_passcodes") or {}).get(normalized)
+    if isinstance(entry, dict) and entry.get("hash"):
+        return verify_passcode_hash(passcode, str(entry["hash"]))
+
+    expected_shared = get_oauth_passcode()
+    return bool(expected_shared and hmac.compare_digest(passcode, expected_shared))
 
 
 def get_allowed_domains() -> set[str]:
@@ -425,6 +545,8 @@ def resolve_oauth_client(client_id: str) -> dict[str, Any] | None:
         if fetched:
             store.save_client(cache_key, fetched)
             return fetched
+        if cached:
+            return cached
         return None
 
     return store.get_client(cid)
@@ -585,6 +707,11 @@ class OAuthStore:
             self._codes: dict[str, dict[str, Any]] = {}
             self._tokens: dict[str, dict[str, Any]] = {}
             self._sso_states: dict[str, dict[str, Any]] = {}
+            self._allowed_users_config: dict[str, Any] = {
+                "added_emails": [],
+                "revoked_emails": [],
+                "user_passcodes": {},
+            }
         else:
             resolved = project_id or os.getenv("FIRESTORE_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT")
             db_name = database or os.getenv("FIRESTORE_DATABASE", "gcp-capacity-hunter")
@@ -672,6 +799,204 @@ class OAuthStore:
             return
         self.client.collection("oauth_tokens").document(token_hash).delete()
 
+    @staticmethod
+    def _normalize_user_passcodes(raw: Any) -> dict[str, dict[str, Any]]:
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in raw.items():
+            email = str(k).strip().lower()
+            if not email or not isinstance(v, dict):
+                continue
+            pw_hash = str(v.get("hash") or "").strip()
+            if not pw_hash:
+                continue
+            out[email] = {
+                "hash": pw_hash,
+                "updated_at": v.get("updated_at") or v.get("created_at"),
+                "updated_by": v.get("updated_by") or v.get("created_by"),
+            }
+        return out
+
+    def get_allowed_users_config(self) -> dict[str, Any]:
+        if self.use_memory:
+            cfg = self._allowed_users_config
+            return {
+                "added_emails": list(cfg.get("added_emails") or []),
+                "revoked_emails": list(cfg.get("revoked_emails") or []),
+                "user_passcodes": self._normalize_user_passcodes(cfg.get("user_passcodes")),
+                "updated_at": cfg.get("updated_at"),
+                "updated_by": cfg.get("updated_by"),
+            }
+        snap = self.client.collection("app_config").document("authorized_users").get()
+        if not snap.exists:
+            return {"added_emails": [], "revoked_emails": [], "user_passcodes": {}}
+        data = snap.to_dict() or {}
+        return {
+            "added_emails": [str(e).strip().lower() for e in (data.get("added_emails") or []) if str(e).strip()],
+            "revoked_emails": [str(e).strip().lower() for e in (data.get("revoked_emails") or []) if str(e).strip()],
+            "user_passcodes": self._normalize_user_passcodes(data.get("user_passcodes")),
+            "updated_at": data.get("updated_at"),
+            "updated_by": data.get("updated_by"),
+        }
+
+    def add_allowed_email(
+        self,
+        email: str,
+        actor_email: str = "",
+        passcode_hash: str | None = None,
+    ) -> dict[str, Any]:
+        global _allowed_emails_cache
+        target = email.strip().lower()
+        actor = actor_email.strip().lower()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        if self.use_memory:
+            added = list(self._allowed_users_config.get("added_emails") or [])
+            revoked = [e for e in (self._allowed_users_config.get("revoked_emails") or []) if e != target]
+            user_passcodes = self._normalize_user_passcodes(self._allowed_users_config.get("user_passcodes"))
+            if target not in added:
+                added.append(target)
+            if passcode_hash:
+                user_passcodes[target] = {"hash": passcode_hash, "updated_at": now_iso, "updated_by": actor}
+            self._allowed_users_config = {
+                "added_emails": sorted(set(added)),
+                "revoked_emails": sorted(set(revoked)),
+                "user_passcodes": user_passcodes,
+                "updated_at": now_iso,
+                "updated_by": actor,
+            }
+            _allowed_emails_cache = None
+            return dict(self._allowed_users_config)
+
+        ref = self.client.collection("app_config").document("authorized_users")
+        transaction = self.client.transaction()
+
+        @firestore.transactional
+        def _txn(tx: Any) -> dict[str, Any]:
+            snap = ref.get(transaction=tx)
+            existing = snap.to_dict() if snap.exists else {}
+            added = {str(e).strip().lower() for e in (existing.get("added_emails") or []) if str(e).strip()}
+            revoked = {str(e).strip().lower() for e in (existing.get("revoked_emails") or []) if str(e).strip()}
+            user_passcodes = self._normalize_user_passcodes(existing.get("user_passcodes"))
+            added.add(target)
+            revoked.discard(target)
+            if passcode_hash:
+                user_passcodes[target] = {"hash": passcode_hash, "updated_at": now_iso, "updated_by": actor}
+            updated = {
+                "added_emails": sorted(added),
+                "revoked_emails": sorted(revoked),
+                "user_passcodes": user_passcodes,
+                "updated_at": now_iso,
+                "updated_by": actor,
+            }
+            tx.set(ref, updated)
+            return updated
+
+        result = _txn(transaction)
+        _allowed_emails_cache = None
+        return result
+
+    def set_user_passcode_hash(
+        self,
+        email: str,
+        passcode_hash: str,
+        actor_email: str = "",
+    ) -> dict[str, Any]:
+        global _allowed_emails_cache
+        target = email.strip().lower()
+        actor = actor_email.strip().lower()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        if self.use_memory:
+            user_passcodes = self._normalize_user_passcodes(self._allowed_users_config.get("user_passcodes"))
+            user_passcodes[target] = {"hash": passcode_hash, "updated_at": now_iso, "updated_by": actor}
+            self._allowed_users_config = {
+                "added_emails": sorted(set(self._allowed_users_config.get("added_emails") or [])),
+                "revoked_emails": sorted(set(self._allowed_users_config.get("revoked_emails") or [])),
+                "user_passcodes": user_passcodes,
+                "updated_at": now_iso,
+                "updated_by": actor,
+            }
+            _allowed_emails_cache = None
+            return dict(self._allowed_users_config)
+
+        ref = self.client.collection("app_config").document("authorized_users")
+        transaction = self.client.transaction()
+
+        @firestore.transactional
+        def _txn(tx: Any) -> dict[str, Any]:
+            snap = ref.get(transaction=tx)
+            existing = snap.to_dict() if snap.exists else {}
+            added = {str(e).strip().lower() for e in (existing.get("added_emails") or []) if str(e).strip()}
+            revoked = {str(e).strip().lower() for e in (existing.get("revoked_emails") or []) if str(e).strip()}
+            user_passcodes = self._normalize_user_passcodes(existing.get("user_passcodes"))
+            user_passcodes[target] = {"hash": passcode_hash, "updated_at": now_iso, "updated_by": actor}
+            updated = {
+                "added_emails": sorted(added),
+                "revoked_emails": sorted(revoked),
+                "user_passcodes": user_passcodes,
+                "updated_at": now_iso,
+                "updated_by": actor,
+            }
+            tx.set(ref, updated)
+            return updated
+
+        result = _txn(transaction)
+        _allowed_emails_cache = None
+        return result
+
+    def remove_allowed_email(self, email: str, actor_email: str = "", *, in_env: bool = False) -> dict[str, Any]:
+        global _allowed_emails_cache
+        target = email.strip().lower()
+        actor = actor_email.strip().lower()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        if self.use_memory:
+            added = [e for e in (self._allowed_users_config.get("added_emails") or []) if e != target]
+            revoked = set(self._allowed_users_config.get("revoked_emails") or [])
+            user_passcodes = self._normalize_user_passcodes(self._allowed_users_config.get("user_passcodes"))
+            user_passcodes.pop(target, None)
+            if in_env:
+                revoked.add(target)
+            self._allowed_users_config = {
+                "added_emails": sorted(set(added)),
+                "revoked_emails": sorted(revoked),
+                "user_passcodes": user_passcodes,
+                "updated_at": now_iso,
+                "updated_by": actor,
+            }
+            _allowed_emails_cache = None
+            return dict(self._allowed_users_config)
+
+        ref = self.client.collection("app_config").document("authorized_users")
+        transaction = self.client.transaction()
+
+        @firestore.transactional
+        def _txn(tx: Any) -> dict[str, Any]:
+            snap = ref.get(transaction=tx)
+            existing = snap.to_dict() if snap.exists else {}
+            added = {str(e).strip().lower() for e in (existing.get("added_emails") or []) if str(e).strip()}
+            revoked = {str(e).strip().lower() for e in (existing.get("revoked_emails") or []) if str(e).strip()}
+            user_passcodes = self._normalize_user_passcodes(existing.get("user_passcodes"))
+            added.discard(target)
+            user_passcodes.pop(target, None)
+            if in_env:
+                revoked.add(target)
+            updated = {
+                "added_emails": sorted(added),
+                "revoked_emails": sorted(revoked),
+                "user_passcodes": user_passcodes,
+                "updated_at": now_iso,
+                "updated_by": actor,
+            }
+            tx.set(ref, updated)
+            return updated
+
+        result = _txn(transaction)
+        _allowed_emails_cache = None
+        return result
+
 
 def get_oauth_store() -> OAuthStore:
     global _oauth_store
@@ -681,13 +1006,16 @@ def get_oauth_store() -> OAuthStore:
 
 
 def set_oauth_store(store: OAuthStore | None) -> None:
-    global _oauth_store
+    global _oauth_store, _allowed_emails_cache
     _oauth_store = store
+    _allowed_emails_cache = None
 
 
 def clear_auth_caches() -> None:
+    global _allowed_emails_cache
     _oidc_discovery_cache.clear()
     _gateway_token_cache.clear()
+    _allowed_emails_cache = None
 
 
 def verify_bearer_token(token: str) -> dict[str, Any] | None:
@@ -1387,7 +1715,7 @@ def create_oauth_router() -> APIRouter:
             return _rerender("Please enter a valid email address.", 400)
         if not is_email_allowed(email):
             return _rerender(f"Email '{email}' is not authorized for this project.", 403)
-        if not hmac.compare_digest(passcode, expected_passcode):
+        if not verify_user_passcode(email, passcode):
             return _rerender("Invalid Connector Access Code.", 401)
 
         raw_code = secrets.token_urlsafe(32)
@@ -1399,7 +1727,7 @@ def create_oauth_router() -> APIRouter:
                 "code_challenge": params["code_challenge"],
                 "code_challenge_method": "S256",
                 "owner_email": email,
-                "auth_method": "oauth_passcode",
+                "auth_method": "per_user_passcode" if has_personal_passcode(email) else "oauth_passcode",
                 "scope": scope,
                 "resource": params.get("resource", ""),
                 "expires_at": time.time() + AUTH_CODE_TTL_SECONDS,
@@ -1764,7 +2092,7 @@ def create_oauth_router() -> APIRouter:
             return _rerender("Please enter a valid email address.", 400)
         if not is_email_allowed(email):
             return _rerender(f"Email '{email}' is not authorized for this project.", 403)
-        if not hmac.compare_digest(passcode, expected_passcode):
+        if not verify_user_passcode(email, passcode):
             return _rerender("Invalid Connector Access Code.", 401)
 
         cookie_val = create_session_cookie_value(email)

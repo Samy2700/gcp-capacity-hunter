@@ -53,6 +53,7 @@ def _reset_env_and_stores(monkeypatch: pytest.MonkeyPatch, client: TestClient):
         "MCP_AUTH_MODE",
         "MCP_OAUTH_PASSCODE",
         "MCP_ALLOWED_EMAILS",
+        "MCP_ADMIN_EMAILS",
         "DEFAULT_USER_EMAIL",
         "PUBLIC_BASE_URL",
         "MCP_SESSION_SECRET",
@@ -818,4 +819,411 @@ def test_zero_trust_api_gateway_forwarded_authorization(
     )
     assert authed.status_code == 200
     assert fake_store.calls == [("list_requests", "alice@example.com")]
+
+
+def test_access_token_24h_ttl_and_cimd_stale_cache_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from gpu_hunter_mcp import oauth_provider
+
+    assert oauth_provider.ACCESS_TOKEN_TTL_SECONDS == 24 * 3600
+    assert oauth_provider.CIMD_CACHE_TTL_SECONDS == 24 * 3600
+
+    store = oauth_provider.OAuthStore(use_memory=True)
+    monkeypatch.setattr(oauth_provider, "get_oauth_store", lambda: store)
+
+    cimd_url = "https://claude.ai/oauth/client-metadata.json"
+    cache_key = f"cimd_{oauth_provider.hash_secret(cimd_url)}"
+    expired_cached = {
+        "client_id": cimd_url,
+        "client_name": "Claude",
+        "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "scope": "mcp:tools",
+        "is_cimd": True,
+        "cimd_expires_at": 1.0,  # expired
+    }
+    store.save_client(cache_key, expired_cached)
+
+    # Simulate transient outbound fetch failure when CIMD cache expires
+    monkeypatch.setattr(oauth_provider, "_fetch_cimd_document", lambda _cid: None)
+    resolved = oauth_provider.resolve_oauth_client(cimd_url)
+    assert resolved is not None
+    assert resolved["client_id"] == cimd_url
+
+
+def test_admin_authorized_users_panel_and_immediate_oauth_enforcement(
+    monkeypatch: pytest.MonkeyPatch,
+    client: TestClient,
+) -> None:
+    from gpu_hunter_mcp import oauth_provider
+
+    _enable_oauth(monkeypatch, allowed="alice@example.com,carol@example.com")
+    monkeypatch.setenv("MCP_SESSION_SECRET", "independent-session-secret-for-test")
+    monkeypatch.setattr(
+        "gpu_hunter_mcp.web_app.call_mcp_tool",
+        lambda *_a, **_kw: _async_val({"requests": [], "hunts": []}),
+    )
+
+    # Admin (alice@example.com) logs in to Web Dashboard with deployer passcode
+    login_alice = client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "alice@example.com",
+            "passcode": "super-secret-passcode-123",
+        },
+        follow_redirects=False,
+    )
+    assert login_alice.status_code == 303
+
+    me_alice = client.get("/api/me")
+    assert me_alice.status_code == 200
+    assert me_alice.json()["email"] == "alice@example.com"
+    assert me_alice.json()["is_admin"] is True
+
+    # Admin lists initial authorized users
+    listed = client.get("/api/admin/allowed-users")
+    assert listed.status_code == 200
+    assert listed.json()["passcode_mode"] is True
+    assert [u["email"] for u in listed.json()["users"]] == ["alice@example.com", "carol@example.com"]
+    assert all(u["has_personal_code"] is False for u in listed.json()["users"])
+
+    # Bob is initially blocked from /login
+    bob_login_before = client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "bob@example.com",
+            "passcode": "super-secret-passcode-123",
+        },
+    )
+    assert bob_login_before.status_code == 403
+
+    # Alice adds Bob -> gets a unique one-time personal access code (no-store, hashed in store)
+    added = client.post("/api/admin/allowed-users", json={"email": "Bob@Example.com"})
+    assert added.status_code == 200
+    assert added.headers.get("cache-control") == "no-store"
+    assert added.json()["added"] == "bob@example.com"
+    bob_code = added.json().get("generated_passcode")
+    assert isinstance(bob_code, str) and len(bob_code) >= 20
+    assert [u["email"] for u in added.json()["users"]] == [
+        "alice@example.com",
+        "bob@example.com",
+        "carol@example.com",
+    ]
+    bob_entry = [u for u in added.json()["users"] if u["email"] == "bob@example.com"][0]
+    assert bob_entry["source"] == "Added in Dashboard"
+    assert bob_entry["removable"] is True
+    assert bob_entry["has_personal_code"] is True
+
+    # Verify raw passcode is NEVER stored in plaintext in OAuthStore — only a salted PBKDF2 hash
+    stored_cfg = oauth_provider.get_oauth_store().get_allowed_users_config()
+    bob_hash_rec = stored_cfg["user_passcodes"]["bob@example.com"]
+    assert bob_hash_rec["hash"].startswith("pbkdf2_sha256$")
+    assert bob_code not in bob_hash_rec["hash"]
+
+    # Admin cannot remove herself (deployer/admin protection)
+    self_rm = client.post("/api/admin/allowed-users/remove", json={"email": "alice@example.com"})
+    assert self_rm.status_code == 400
+    assert "deployer/admin" in self_rm.json()["detail"]
+
+    # Domain restriction enforcement when OIDC_ALLOWED_DOMAINS is set
+    monkeypatch.setenv("OIDC_ALLOWED_DOMAINS", "example.com")
+    bad_dom = client.post("/api/admin/allowed-users", json={"email": "intruder@evil.com"})
+    assert bad_dom.status_code == 400
+    assert "OIDC_ALLOWED_DOMAINS" in bad_dom.json()["detail"]
+    monkeypatch.delenv("OIDC_ALLOWED_DOMAINS", raising=False)
+
+    # Admin issues a personal code for deploy-time user carol@example.com
+    rot_carol = client.post("/api/admin/allowed-users/rotate-code", json={"email": "carol@example.com"})
+    assert rot_carol.status_code == 200
+    assert rot_carol.headers.get("cache-control") == "no-store"
+    carol_code_1 = rot_carol.json()["generated_passcode"]
+    assert isinstance(carol_code_1, str) and len(carol_code_1) >= 20 and carol_code_1 != bob_code
+    carol_entry = [u for u in rot_carol.json()["users"] if u["email"] == "carol@example.com"][0]
+    assert carol_entry["has_personal_code"] is True
+
+    # Rotating for an unknown user returns 404
+    rot_missing = client.post("/api/admin/allowed-users/rotate-code", json={"email": "nobody@example.com"})
+    assert rot_missing.status_code == 404
+
+    # Anti-impersonation: Carol's old shared deploy passcode is NOW rejected (401)
+    client.cookies.clear()
+    carol_shared = client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "carol@example.com",
+            "passcode": "super-secret-passcode-123",
+        },
+        follow_redirects=False,
+    )
+    assert carol_shared.status_code == 401
+
+    # Anti-impersonation: Carol cannot impersonate Bob using Carol's code (401)
+    carol_as_bob = client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "bob@example.com",
+            "passcode": carol_code_1,
+        },
+        follow_redirects=False,
+    )
+    assert carol_as_bob.status_code == 401
+
+    # Carol's personal code works on /login
+    carol_ok = client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "carol@example.com",
+            "passcode": carol_code_1,
+        },
+        follow_redirects=False,
+    )
+    assert carol_ok.status_code == 303
+
+    # Alice rotates Carol's code again -> carol_code_1 is invalidated immediately
+    client.cookies.clear()
+    client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "alice@example.com",
+            "passcode": "super-secret-passcode-123",
+        },
+        follow_redirects=False,
+    )
+    rot_carol_2 = client.post("/api/admin/allowed-users/rotate-code", json={"email": "carol@example.com"})
+    assert rot_carol_2.status_code == 200
+    carol_code_2 = rot_carol_2.json()["generated_passcode"]
+    assert carol_code_2 != carol_code_1
+
+    client.cookies.clear()
+    assert client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "carol@example.com",
+            "passcode": carol_code_1,
+        },
+        follow_redirects=False,
+    ).status_code == 401
+    assert client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "carol@example.com",
+            "passcode": carol_code_2,
+        },
+        follow_redirects=False,
+    ).status_code == 303
+
+    # Alice removes deploy-time non-admin user carol@example.com -> deletes her hash too
+    client.cookies.clear()
+    client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "alice@example.com",
+            "passcode": "super-secret-passcode-123",
+        },
+        follow_redirects=False,
+    )
+    rm_carol = client.post("/api/admin/allowed-users/remove", json={"email": "carol@example.com"})
+    assert rm_carol.status_code == 200
+    assert [u["email"] for u in rm_carol.json()["users"]] == ["alice@example.com", "bob@example.com"]
+    assert "carol@example.com" not in oauth_provider.get_allowed_emails()
+    assert "carol@example.com" not in oauth_provider.get_oauth_store().get_allowed_users_config()["user_passcodes"]
+
+    # Anti-impersonation for Bob: shared deploy passcode fails (401), Bob trying Alice's email with Bob's code fails (401)
+    client.cookies.clear()
+    assert client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "bob@example.com",
+            "passcode": "super-secret-passcode-123",
+        },
+        follow_redirects=False,
+    ).status_code == 401
+    assert client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "alice@example.com",
+            "passcode": bob_code,
+        },
+        follow_redirects=False,
+    ).status_code == 401
+
+    # Bob logs in to /login with his personal code -> succeeds!
+    login_bob = client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "bob@example.com",
+            "passcode": bob_code,
+        },
+        follow_redirects=False,
+    )
+    assert login_bob.status_code == 303
+
+    me_bob = client.get("/api/me")
+    assert me_bob.status_code == 200
+    assert me_bob.json()["email"] == "bob@example.com"
+    assert me_bob.json()["is_admin"] is False
+
+    # Bob CANNOT access admin allowed-users endpoints (403)
+    assert client.get("/api/admin/allowed-users").status_code == 403
+    assert client.post("/api/admin/allowed-users", json={"email": "eve@example.com"}).status_code == 403
+    assert client.post("/api/admin/allowed-users/rotate-code", json={"email": "alice@example.com"}).status_code == 403
+    assert client.post("/api/admin/allowed-users/remove", json={"email": "alice@example.com"}).status_code == 403
+
+    # Bob completes full OAuth authorize + token exchange with his personal code
+    bob_client_id, bob_auth_code, bob_verifier = _register_and_authorize(
+        client,
+        email="bob@example.com",
+        passcode=bob_code,
+    )
+    tok = client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": bob_auth_code,
+            "client_id": bob_client_id,
+            "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+            "code_verifier": bob_verifier,
+        },
+    )
+    assert tok.status_code == 200
+    token_info = verify_bearer_token(tok.json()["access_token"])
+    assert token_info is not None
+    assert token_info["email"] == "bob@example.com"
+
+    # Alice logs back in, removes Bob -> Bob's hash & access are revoked
+    client.cookies.clear()
+    client.post(
+        "/login",
+        data={
+            "csrf_token": oauth_provider.create_csrf_token(),
+            "email": "alice@example.com",
+            "passcode": "super-secret-passcode-123",
+        },
+        follow_redirects=False,
+    )
+    rm_bob = client.post("/api/admin/allowed-users/remove", json={"email": "bob@example.com"})
+    assert rm_bob.status_code == 200
+    assert oauth_provider.is_email_allowed("bob@example.com") is False
+    assert "bob@example.com" not in oauth_provider.get_oauth_store().get_allowed_users_config()["user_passcodes"]
+
+    # SSO-only mode (no MCP_OAUTH_PASSCODE): adding a user omits generated_passcode, rotate-code returns 400
+    monkeypatch.setenv("MCP_OAUTH_PASSCODE", "")
+    sso_add = client.post("/api/admin/allowed-users", json={"email": "dave@example.com"})
+    assert sso_add.status_code == 200
+    assert sso_add.json()["passcode_mode"] is False
+    assert "generated_passcode" not in sso_add.json()
+    sso_rot = client.post("/api/admin/allowed-users/rotate-code", json={"email": "dave@example.com"})
+    assert sso_rot.status_code == 400
+    assert "Corporate SSO" in sso_rot.json()["detail"]
+
+    # Dashboard HTML contains the admin panel & passcode banner elements
+    ui = client.get("/")
+    assert ui.status_code == 200
+    assert 'id="admin-users-card"' in ui.text
+    assert 'id="admin-new-email"' in ui.text
+    assert 'id="admin-passcode-banner"' in ui.text
+    assert "rotateUserCode" in ui.text
+
+
+async def _async_val(val: Any) -> Any:
+    return val
+
+
+def test_oauth_store_firestore_authorized_users_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
+    from gpu_hunter_mcp import oauth_provider
+    from gpu_hunter_mcp.oauth_provider import OAuthStore, hash_user_passcode, verify_passcode_hash
+
+    monkeypatch.setattr(oauth_provider.firestore, "transactional", lambda fn: fn)
+
+    docs: dict[str, dict[str, dict[str, Any]]] = {}
+
+    class _Snap:
+        def __init__(self, data: dict[str, Any] | None) -> None:
+            self._data = dict(data) if data is not None else None
+            self.exists = data is not None
+
+        def to_dict(self) -> dict[str, Any]:
+            return dict(self._data or {})
+
+    class _DocRef:
+        def __init__(self, col: str, doc_id: str) -> None:
+            self._col = docs.setdefault(col, {})
+            self._id = doc_id
+
+        def get(self, transaction: Any = None) -> _Snap:  # noqa: ARG002
+            return _Snap(self._col.get(self._id))
+
+        def set(self, data: dict[str, Any]) -> None:
+            self._col[self._id] = dict(data)
+
+    class _Col:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        def document(self, doc_id: str) -> _DocRef:
+            return _DocRef(self._name, doc_id)
+
+    class _Tx:
+        def set(self, ref: _DocRef, data: dict[str, Any]) -> None:
+            ref.set(data)
+
+    class _Client:
+        def collection(self, name: str) -> _Col:
+            return _Col(name)
+
+        def transaction(self) -> _Tx:
+            return _Tx()
+
+    store = OAuthStore(project_id="proj-fs", database="gcp-capacity-hunter", client=_Client())
+    assert store.get_allowed_users_config() == {
+        "added_emails": [],
+        "revoked_emails": [],
+        "user_passcodes": {},
+    }
+
+    bob_hash = hash_user_passcode("bob-personal-secret-1")
+    after_add = store.add_allowed_email(
+        "Bob@Company.com",
+        actor_email="Alice@Company.com",
+        passcode_hash=bob_hash,
+    )
+    assert after_add["added_emails"] == ["bob@company.com"]
+    assert after_add["updated_by"] == "alice@company.com"
+    assert verify_passcode_hash("bob-personal-secret-1", after_add["user_passcodes"]["bob@company.com"]["hash"])
+    assert not verify_passcode_hash("wrong-secret", after_add["user_passcodes"]["bob@company.com"]["hash"])
+
+    bob_hash_2 = hash_user_passcode("bob-personal-secret-2")
+    after_rot = store.set_user_passcode_hash("bob@company.com", bob_hash_2, actor_email="alice@company.com")
+    assert verify_passcode_hash("bob-personal-secret-2", after_rot["user_passcodes"]["bob@company.com"]["hash"])
+    assert not verify_passcode_hash("bob-personal-secret-1", after_rot["user_passcodes"]["bob@company.com"]["hash"])
+
+    after_rm = store.remove_allowed_email("carol@company.com", actor_email="alice@company.com", in_env=True)
+    assert after_rm["added_emails"] == ["bob@company.com"]
+    assert after_rm["revoked_emails"] == ["carol@company.com"]
+    assert "bob@company.com" in after_rm["user_passcodes"]
+
+    after_rm_bob = store.remove_allowed_email("bob@company.com", actor_email="alice@company.com", in_env=False)
+    assert after_rm_bob["added_emails"] == []
+    assert "bob@company.com" not in after_rm_bob["user_passcodes"]
+
+    reloaded = store.get_allowed_users_config()
+    assert reloaded["added_emails"] == []
+    assert reloaded["revoked_emails"] == ["carol@company.com"]
+    assert reloaded["user_passcodes"] == {}
+
+
+
 
