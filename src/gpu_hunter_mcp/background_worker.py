@@ -11,6 +11,11 @@ from gpu_hunter_mcp.provisioner import (
     execute_gcp_provisioning,
     sync_gcp_operation_status,
 )
+from gpu_hunter_mcp.vertex_advisor import (
+    format_escalation_notification,
+    generate_escalation_advice,
+    should_trigger_ai_escalation,
+)
 
 ZONE_FAILOVER_COOLDOWN_MINUTES = 30
 MAX_AUTO_PROVISION_ZONES_PER_TICK = 3
@@ -850,7 +855,7 @@ def evaluate_mission_once(
         )
         return {"mission_id": mission_id, "outcome": "CALENDAR_MATCH", "mission": updated, "notification": notif}
 
-    # 4. No match yet -> reschedule next poll cleanly
+    # 4. No match yet -> check if Vertex AI Gemini escalation brain should wake up, then reschedule
     poll_sec = int(mission.get("poll_interval_seconds") or 300)
     next_dt = now_dt + timedelta(seconds=poll_sec)
     top0 = all_options[0] if all_options else None
@@ -868,20 +873,151 @@ def evaluate_mission_once(
     else:
         summary = f"Check #{attempt_count}: no candidate zones returned for {mission['gpu_type']} ({mission.get('geo_constraint')})."
 
-    updated = store.update_mission(
+    update_fields: dict[str, Any] = {
+        "attempt_count": attempt_count,
+        "last_checked_at": now_dt.isoformat(),
+        "next_check_at": next_dt.isoformat(),
+        "last_summary": summary,
+        "best_candidate": _compact_candidate(top0),
+        "cooldown_zones": cooldowns,
+        "lease_until": None,
+        "lease_owner": None,
+    }
+
+    ai_advice: dict[str, Any] | None = None
+    ai_notif: dict[str, Any] | None = None
+    should_ai, ai_reason = should_trigger_ai_escalation(
+        mission,
+        all_options,
+        now_dt,
+        attempt_count=attempt_count,
+    )
+    if should_ai:
+        ai_advice = generate_escalation_advice(
+            mission={**mission, "attempt_count": attempt_count},
+            all_options=all_options,
+            calendar_windows=calendar_windows,
+            trigger_reason=ai_reason,
+        )
+        ai_headline, ai_summary, ai_facts, ai_steps = format_escalation_notification(mission, ai_advice)
+        update_fields.update(
+            {
+                "last_ai_escalation_at": now_dt.isoformat(),
+                "ai_escalation": ai_advice,
+                "unread_alert": True,
+                "unread_alert_summary": f"{ai_advice.get('headline', 'AI Pivot Advisory')} — {ai_advice.get('diagnosis', '')}",
+                "last_notified_at": now_dt.isoformat(),
+            }
+        )
+        store.add_mission_event(
+            mission_id=mission_id,
+            owner_email=owner,
+            event_type="AI_ESCALATION",
+            summary=ai_summary,
+            details={
+                "trigger_reason": ai_reason,
+                "advisor_source": ai_advice.get("advisor_source"),
+                "root_cause": ai_advice.get("root_cause"),
+                "recommended_pivots": ai_advice.get("recommended_pivots", []),
+            },
+        )
+        ai_notif = send_and_log_notification(
+            store=store,
+            owner_email=owner,
+            to_email=notify_to,
+            event_type="AI_ESCALATION",
+            headline=ai_headline,
+            summary=ai_summary,
+            facts=ai_facts,
+            next_steps=ai_steps,
+            mission_id=mission_id,
+        )
+
+    updated = store.update_mission(mission_id, update_fields)
+    if ai_advice:
+        return {
+            "mission_id": mission_id,
+            "outcome": "AI_ESCALATION",
+            "mission": updated,
+            "ai_escalation": ai_advice,
+            "notification": ai_notif,
+        }
+    return {"mission_id": mission_id, "outcome": "NO_MATCH", "mission": updated}
+
+
+def analyze_mission_with_ai(
+    store: Any,
+    *,
+    mission_id: str,
+    owner_email: str,
+    notify_channels: bool = False,
+) -> dict[str, Any]:
+    """
+    On-demand Vertex AI Gemini pivot diagnosis for an existing background hunt mission.
+    Probes live GCP telemetry and generates structured root-cause & fallback TPU/GPU/CPU pivots.
+    """
+    now_dt = _now_utc()
+    mission = store.get_mission(mission_id=mission_id, owner_email=owner_email)
+    if not mission:
+        raise KeyError(f"Mission '{mission_id}' not found.")
+
+    hunt = run_gpu_hunt(
+        project_id=mission["project_id"],
+        gpu_type=mission["gpu_type"],
+        gpu_count=int(mission.get("gpu_count") or 1),
+        consumption_model=mission.get("consumption_model") or "ANY",
+        geo_constraint=mission.get("geo_constraint") or "GLOBAL",
+        allow_fallback=True,
+        gcs_bucket_region=mission.get("gcs_bucket_region"),
+        include_capacity_advice=True,
+        include_all_options=True,
+    )
+    all_options = hunt.get("all_options") or hunt.get("top_options") or []
+
+    advice = generate_escalation_advice(
+        mission=mission,
+        all_options=all_options,
+        calendar_windows=[],
+        trigger_reason="on_demand",
+    )
+    store.update_mission(
         mission_id,
         {
-            "attempt_count": attempt_count,
-            "last_checked_at": now_dt.isoformat(),
-            "next_check_at": next_dt.isoformat(),
-            "last_summary": summary,
-            "best_candidate": _compact_candidate(top0),
-            "cooldown_zones": cooldowns,
-            "lease_until": None,
-            "lease_owner": None,
+            "last_ai_escalation_at": now_dt.isoformat(),
+            "ai_escalation": advice,
         },
     )
-    return {"mission_id": mission_id, "outcome": "NO_MATCH", "mission": updated}
+    store.add_mission_event(
+        mission_id=mission_id,
+        owner_email=owner_email,
+        event_type="AI_ESCALATION",
+        summary=str(advice.get("diagnosis") or ""),
+        details={
+            "trigger_reason": "on_demand",
+            "advisor_source": advice.get("advisor_source"),
+            "root_cause": advice.get("root_cause"),
+            "recommended_pivots": advice.get("recommended_pivots", []),
+        },
+    )
+    notif = None
+    if notify_channels:
+        ai_headline, ai_summary, ai_facts, ai_steps = format_escalation_notification(mission, advice)
+        notif = send_and_log_notification(
+            store=store,
+            owner_email=owner_email,
+            to_email=mission.get("notify_email") or owner_email,
+            event_type="AI_ESCALATION",
+            headline=ai_headline,
+            summary=ai_summary,
+            facts=ai_facts,
+            next_steps=ai_steps,
+            mission_id=mission_id,
+        )
+    return {
+        "mission_id": mission_id,
+        "ai_escalation": advice,
+        "notification": notif,
+    }
 
 
 def run_worker_tick(

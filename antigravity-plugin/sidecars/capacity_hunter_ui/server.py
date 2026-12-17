@@ -178,6 +178,11 @@ class StdlibCloudClient:
                 pass
         except HTTPError as exc:
             if exc.code not in (302, 303):
+                if exc.code == 401:
+                    raise RuntimeError(
+                        "Sign-in rejected (HTTP 401 — Connector Access Code invalid or rotated). "
+                        "Reconnect in Tab 2 with your latest Access Code (or run ./deploy.sh --show-info)."
+                    ) from exc
                 raise RuntimeError(f"Login failed (HTTP {exc.code}).") from exc
 
         cookie_val = ""

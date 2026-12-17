@@ -378,6 +378,7 @@ def test_mcp_rpc_over_both_paths_and_refresh_and_owner_enforcement(client: TestC
             "get_background_hunt_details",
             "update_background_hunt",
             "run_background_hunt_now",
+            "analyze_mission_with_ai",
             "list_my_alerts",
             "send_test_email_alert",
             "configure_slack_notifications",

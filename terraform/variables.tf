@@ -201,3 +201,21 @@ variable "sendgrid_api_key" {
   default     = ""
   sensitive   = true
 }
+
+variable "enable_vertex_ai_escalation" {
+  description = "Enable Vertex AI (Gemini Flash) escalation reasoning in the 7-day background worker when hunts hit quota=0 or prolonged stockouts."
+  type        = bool
+  default     = true
+}
+
+variable "vertex_ai_location" {
+  description = "Optional Vertex AI region override (defaults to var.region)."
+  type        = string
+  default     = ""
+}
+
+variable "vertex_ai_model" {
+  description = "Vertex AI Gemini model used for background escalation pivot advisories."
+  type        = string
+  default     = "gemini-2.5-flash"
+}

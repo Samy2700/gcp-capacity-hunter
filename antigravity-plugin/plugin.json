@@ -1,11 +1,29 @@
 {
   "name": "capacity-hunter",
-  "version": "2.2.0",
-  "description": "Chat-first GCP GPU Capacity Advisor, autonomous 7-day background hunting agent, Workspace IaC patcher, and optional AuxPane visual dashboard.",
+  "displayName": "Capacity Hunter",
+  "version": "2.3.0",
+  "category": "deployment",
+  "description": "Chat-first Google Cloud GPU, Cloud TPU (v5e/v5p/v6e Trillium), and Large CPU/Memory capacity advisor, autonomous 7-day background hunting agent with Vertex AI Gemini escalations, Workspace IaC patcher, and interactive MCP Apps cards.",
+  "keywords": [
+    "gcp",
+    "gpu",
+    "tpu",
+    "trillium",
+    "h100",
+    "h200",
+    "b200",
+    "capacity",
+    "terraform",
+    "finops",
+    "dws",
+    "vertex-ai"
+  ],
   "logo": "assets/logo.svg",
+  "homepage": "https://github.com/Samy2700/gcp-capacity-hunter",
+  "repository": "https://github.com/Samy2700/gcp-capacity-hunter",
   "suggestedPrompts": [
-    "I need to fine-tune a 70B LLM in Europe under $40/hr — what GPU should I use, check live GCP availability, and tell me what to do",
-    "I'm hitting ZONE_RESOURCE_POOL_EXHAUSTED on 8x H100 in Europe — diagnose why, suggest pivots, and start a $0 7-day background hunt",
-    "Find the best available GPU zone right now and patch my workspace Terraform/YAML configs"
+    "I need to fine-tune a 70B LLM in Europe for 3 days under $40/hr — compare GPUs vs Cloud TPUs (v5e/v6e Trillium) with full vCPU+RAM costs and check live availability",
+    "I keep hitting ZONE_RESOURCE_POOL_EXHAUSTED on 8x H100 in Europe — diagnose why, suggest pivots, and start a $0 7-day autonomous hunt",
+    "Find the best available GCP GPU, TPU, or High-Memory CPU zone right now and patch my workspace Terraform/YAML configs"
   ]
 }

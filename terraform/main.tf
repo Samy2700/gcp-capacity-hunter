@@ -43,6 +43,8 @@ locals {
   required_apis = toset(concat(
     [
       "compute.googleapis.com",
+      "tpu.googleapis.com",
+      "cloudbilling.googleapis.com",
       "logging.googleapis.com",
       "firestore.googleapis.com",
       "run.googleapis.com",
@@ -50,6 +52,7 @@ locals {
       "artifactregistry.googleapis.com",
       "cloudbuild.googleapis.com",
     ],
+    var.enable_vertex_ai_escalation ? ["aiplatform.googleapis.com"] : [],
     local.use_secret_manager ? ["secretmanager.googleapis.com"] : [],
     var.enable_background_scheduler ? ["cloudscheduler.googleapis.com"] : [],
     local.use_api_gateway ? [
@@ -62,12 +65,17 @@ locals {
   sa_roles = toset(concat(
     [
       "roles/compute.viewer",
+      "roles/tpu.viewer",
       "roles/logging.viewer",
       "roles/datastore.user",
     ],
+    var.enable_vertex_ai_escalation ? [
+      "roles/aiplatform.user",
+    ] : [],
     var.enable_live_provisioning ? [
       "roles/compute.instanceAdmin.v1",
       "roles/compute.futureReservationUser",
+      "roles/tpu.admin",
     ] : []
   ))
 }
@@ -339,6 +347,18 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
       env {
         name  = "ALLOW_CHAT_APPROVAL"
         value = var.allow_chat_approval ? "true" : "false"
+      }
+      env {
+        name  = "ENABLE_VERTEX_AI_ESCALATION"
+        value = var.enable_vertex_ai_escalation ? "true" : "false"
+      }
+      env {
+        name  = "VERTEX_AI_LOCATION"
+        value = var.vertex_ai_location != "" ? var.vertex_ai_location : var.region
+      }
+      env {
+        name  = "VERTEX_AI_MODEL"
+        value = var.vertex_ai_model
       }
       env {
         name  = "MCP_AUTH_MODE"
