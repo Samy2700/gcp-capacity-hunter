@@ -5,12 +5,14 @@ on:
     branches:
       - main
       - feat/v2-capacity-hunter
+      - feat/v3-capacity-hunter
     tags:
       - "v*"
   pull_request:
     branches:
       - main
       - feat/v2-capacity-hunter
+      - feat/v3-capacity-hunter
 
 permissions:
   contents: read
@@ -88,3 +90,30 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  package-antigravity-vsix:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run Antigravity extension unit tests
+        working-directory: antigravity-extension
+        run: node --test test/extension.test.js
+
+      - name: Package Antigravity / VS Code .vsix extension
+        working-directory: antigravity-extension
+        run: |
+          mkdir -p ../dist
+          npx --yes @vscode/vsce package --no-dependencies -o ../dist/capacity-hunter-2.0.0.vsix
+
+      - name: Upload .vsix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: capacity-hunter-antigravity-vsix
+          path: dist/capacity-hunter-2.0.0.vsix

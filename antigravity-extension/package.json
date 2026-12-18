@@ -1,0 +1,107 @@
+{
+  "name": "capacity-hunter-antigravity",
+  "displayName": "Capacity Hunter — GCP GPU/TPU Agent",
+  "description": "Enterprise GCP GPU, Cloud TPU (v5e/v5p/v6e Trillium), and Large CPU/Memory capacity advisor, 7-day autonomous hunter, Vertex AI pivot brain, RBAC/4-eyes governance, and 1-click Remote MCP setup for Google Antigravity and VS Code.",
+  "version": "2.0.0",
+  "publisher": "capacity-hunter",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Samy2700/gcp-capacity-hunter"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Machine Learning",
+    "Visualization"
+  ],
+  "keywords": [
+    "gcp",
+    "gpu",
+    "tpu",
+    "antigravity",
+    "mcp",
+    "vertex-ai",
+    "capacity",
+    "finops"
+  ],
+  "icon": "media/icon.png",
+  "activationEvents": [
+    "onView:capacityHunter.panel",
+    "onCommand:capacityHunter.connect",
+    "onCommand:capacityHunter.syncMcp",
+    "onCommand:capacityHunter.openDashboard"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "capacityHunter",
+          "title": "Capacity Hunter",
+          "icon": "media/sidebar-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "capacityHunter": [
+        {
+          "type": "webview",
+          "id": "capacityHunter.panel",
+          "name": "GCP GPU & TPU Agent"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "capacityHunter.connect",
+        "title": "Capacity Hunter: Connect to Cloud Agent"
+      },
+      {
+        "command": "capacityHunter.connectSso",
+        "title": "Capacity Hunter: Sign in with Corporate SSO (OAuth 2.1)"
+      },
+      {
+        "command": "capacityHunter.syncMcp",
+        "title": "Capacity Hunter: Auto-Configure Remote MCP in Antigravity"
+      },
+      {
+        "command": "capacityHunter.installSkill",
+        "title": "Capacity Hunter: Install Capacity Advisor Skill in Workspace"
+      },
+      {
+        "command": "capacityHunter.openDashboard",
+        "title": "Capacity Hunter: Open Full Web Dashboard"
+      },
+      {
+        "command": "capacityHunter.refresh",
+        "title": "Capacity Hunter: Refresh Missions & Governance"
+      },
+      {
+        "command": "capacityHunter.disconnect",
+        "title": "Capacity Hunter: Disconnect & Clear Credentials"
+      }
+    ],
+    "configuration": {
+      "title": "Capacity Hunter",
+      "properties": {
+        "capacityHunter.gatewayUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Deployed Capacity Hunter v2 API Gateway / Cloud Run base URL (e.g., https://capacity-hunter-gw-xxxx.ew.gateway.dev)"
+        },
+        "capacityHunter.autoSyncMcp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically register the remote /mcp server in Antigravity's mcp_config.json when connecting."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/extension.test.js",
+    "package": "npx --yes @vscode/vsce package --no-dependencies -o ../dist/capacity-hunter-2.0.0.vsix"
+  }
+}
