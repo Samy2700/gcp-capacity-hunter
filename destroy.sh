@@ -357,11 +357,21 @@ PY
   )
 }
 
+delete_capacity_hunter_api_configs() {
+  local cfg_id
+  while read -r cfg_id; do
+    [[ -z "${cfg_id}" ]] && continue
+    echo "  Deleting API Config '${cfg_id}'..."
+    gcloud api-gateway api-configs delete "${cfg_id}" --api="capacity-hunter-api" --project="${PROJECT_ID}" --quiet || true
+  done < <(gcloud api-gateway api-configs list --api="capacity-hunter-api" --project="${PROJECT_ID}" --format="value(name.basename())" --quiet 2>/dev/null || true)
+}
+
 if [[ "${HAS_MATCHING_STATE}" == "true" ]] && command -v terraform >/dev/null 2>&1; then
   echo ""
-  echo "[1/2] Deleting API Gateways (so ApiConfigs detach cleanly) & running Terraform destroy..."
-  # Delete live gateways before terraform destroy so ApiConfigs are never blocked by untracked or slow-detaching gateways
+  echo "[1/2] Deleting API Gateways & API Configs (so capacity-hunter-api deletes cleanly) & running Terraform destroy..."
+  # Delete live gateways and all nested ApiConfigs (including any created out-of-band via gcloud) before terraform destroy
   delete_capacity_hunter_gateways
+  delete_capacity_hunter_api_configs
   unset GOOGLE_OAUTH_ACCESS_TOKEN
   GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)"
   if [[ -z "${GOOGLE_OAUTH_ACCESS_TOKEN}" ]]; then
@@ -372,6 +382,7 @@ if [[ "${HAS_MATCHING_STATE}" == "true" ]] && command -v terraform >/dev/null 2>
   pushd terraform >/dev/null
   terraform init -upgrade -input=false >/dev/null
   terraform state rm 'google_api_gateway_gateway.gpu_hunter[0]' >/dev/null 2>&1 || true
+  terraform state rm 'google_api_gateway_api_config.gpu_hunter[0]' >/dev/null 2>&1 || true
   terraform destroy ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} \
     -var="project_id=${PROJECT_ID}" \
     -var="region=${REGION}" \
@@ -385,12 +396,7 @@ echo "[2/2] Verifying & cleaning up any remaining Capacity Hunter resources via 
 
 # 1. API Gateway (gateways -> api-configs -> api)
 delete_capacity_hunter_gateways
-
-while read -r cfg_id; do
-  [[ -z "${cfg_id}" ]] && continue
-  echo "  Deleting API Config '${cfg_id}'..."
-  gcloud api-gateway api-configs delete "${cfg_id}" --api="capacity-hunter-api" --project="${PROJECT_ID}" --quiet || true
-done < <(gcloud api-gateway api-configs list --api="capacity-hunter-api" --project="${PROJECT_ID}" --format="value(name.basename())" --quiet 2>/dev/null || true)
+delete_capacity_hunter_api_configs
 
 gcloud api-gateway apis delete "capacity-hunter-api" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
 

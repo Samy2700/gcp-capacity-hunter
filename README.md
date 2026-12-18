@@ -1,6 +1,13 @@
 # Capacity Hunter v2
 
-**Capacity Hunter** is a self-hosted autonomous GPU hunting agent, MCP server, and Web Dashboard deployed **100% inside your own GCP project**. It lets **Claude** (`claude.ai`, Desktop, Chromebook, and Mobile) inspect real-time GCP GPU availability, quotas, Spot obtainability, and future reservation windows—or **launch 1–30 day autonomous background hunts** (powered by Cloud Scheduler + Firestore) that continuously watch capacity, auto-propose or budget-capped auto-reserve with zone failover, and notify you by email when capacity appears.
+[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/Samy2700/gcp-capacity-hunter&cloudshell_tutorial=tutorial.md)
+
+**Capacity Hunter** is an enterprise-ready, self-hosted GCP capacity advisor, autonomous 7-day hunting agent (with Vertex AI Gemini escalations), MCP server (**Claude Connector + Google Antigravity Plugin** with SEP-1865 MCP Apps), and Web Dashboard deployed **100% inside your own GCP project**.
+
+* **Multi-Compute Catalog:** NVIDIA GPUs (`B200`, `H200`, `H100 Mega`, `H100`, `A100 80GB/40GB`, `L4`, `T4`), **Google Cloud TPUs** (`v6e Trillium`, `v5e`, `v5p`), and **Large CPU/Memory VMs** (`C4 HighMem`, `C3 HighCPU`, `M3 UltraMem/MegaMem`, `N4 HighMem`).
+* **Multi-Project & Live Signals:** Parallel multi-project capacity hunting, Shared Reservation detection, live **Cloud Quotas API** TPU chip quotas, **Cloud Billing Catalog API** regional pricing (`Accelerator + vCPU + RAM` + 1yr/3yr CUDs), Spot Capacity Advisor, Calendar Mode, and 48h stockout logs.
+* **Enterprise Governance:** OAuth 2.1 + Corporate Google/Okta SSO (for both Claude and Antigravity), 4-role RBAC (`VIEWER` / `REQUESTER` / `APPROVER` / `ADMIN`) with 4-eyes peer approval, Org-wide hourly burn caps, Idle GPU detection, Shared VPC / No-External-IP / GKE / Future Reservation profiles, and **Slack, Google Chat, Microsoft Teams, HMAC Webhook & Email** alerts.
+* **60-Second Pre-Built Deploy:** Run `./deploy.sh --prebuilt-image --auto-connect` to skip Docker/Cloud Build completely (or omit `--prebuilt-image` to build inside your own project).
 
 ---
 

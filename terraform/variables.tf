@@ -219,3 +219,39 @@ variable "vertex_ai_model" {
   type        = string
   default     = "gemini-2.5-flash"
 }
+
+variable "allowed_target_projects" {
+  description = "Optional comma-separated GCP project IDs to probe in parallel for multi-project hunting (gpu-hunter-sa must have viewer IAM on each project)."
+  type        = string
+  default     = ""
+}
+
+variable "org_max_hourly_usd" {
+  description = "Optional global org-wide hourly FinOps burn cap across all PROVISIONING/PROVISIONED resources (0 = disabled)."
+  type        = number
+  default     = 0
+}
+
+variable "require_peer_approval_above_usd" {
+  description = "Optional hourly USD threshold above which 4-eyes peer approval by another APPROVER/ADMIN is required (0 = disabled)."
+  type        = number
+  default     = 0
+}
+
+variable "shared_vpc_subnet" {
+  description = "Optional Shared VPC subnetwork self-link for enterprise VM provisioning."
+  type        = string
+  default     = ""
+}
+
+variable "disable_external_ip" {
+  description = "If true, provisioned GPU/CPU VMs omit public external IP accessConfigs (VPC-private)."
+  type        = bool
+  default     = false
+}
+
+variable "finops_required_labels" {
+  description = "Optional comma-separated key=value FinOps labels automatically attached to provisioned resources (e.g., cost-center=ml-eng,env=prod)."
+  type        = string
+  default     = ""
+}

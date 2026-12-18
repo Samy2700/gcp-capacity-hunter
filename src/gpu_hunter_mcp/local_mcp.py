@@ -17,18 +17,23 @@ Hybrid Local + Cloud MCP Server for the Capacity Hunter Antigravity Plugin.
     to run live hunts, 7-day background missions, Slack/Chat alerts, and $0 proposals.
 """
 
+import base64
+import hashlib
 from http.cookiejar import CookieJar
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 from typing import Any, Callable, Optional
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
+import webbrowser
 
 from gpu_hunter_mcp.catalog import GPU_CATALOG, GPUSpec, resolve_machine_shape
 from gpu_hunter_mcp.mcp_apps import (
@@ -189,10 +194,121 @@ def _get_gcloud_id_token(audience: str | None = None) -> str:
         ).strip()
 
 
+def _pkce_pair() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return verifier, challenge
+
+
+def _run_oauth_pkce_browser_login(base_url: str, *, timeout_seconds: int = 120) -> dict[str, Any]:
+    """
+    Runs RFC 7636 PKCE + RFC 7591 Dynamic Client Registration + RFC 8252 loopback callback
+    against a Capacity Hunter OAuth 2.1 / Corporate OIDC SSO server (pure Python stdlib).
+    """
+    captured: dict[str, str] = {}
+
+    class _CallbackHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            captured["code"] = (qs.get("code") or [""])[0]
+            captured["state"] = (qs.get("state") or [""])[0]
+            captured["error"] = (qs.get("error") or [""])[0]
+            body = (
+                b"<html><body style='font-family:system-ui;padding:32px;'>"
+                b"<h2>Capacity Hunter Connected!</h2>"
+                b"<p>You can close this tab and return to Google Antigravity.</p></body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
+    httpd.timeout = timeout_seconds
+    port = httpd.server_address[1]
+    redirect_uri = f"http://127.0.0.1:{port}/callback"
+
+    try:
+        reg_body = json.dumps(
+            {
+                "client_name": "Capacity Hunter Antigravity Plugin",
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            }
+        ).encode("utf-8")
+        reg_req = Request(
+            f"{base_url}/oauth/register",
+            data=reg_body,
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        with build_opener().open(reg_req, timeout=20) as resp:
+            reg = json.loads(resp.read().decode("utf-8"))
+        client_id = str(reg.get("client_id") or "")
+        if not client_id:
+            raise RuntimeError("OAuth Dynamic Client Registration did not return a client_id.")
+
+        verifier, challenge = _pkce_pair()
+        state = secrets.token_urlsafe(24)
+        auth_url = f"{base_url}/oauth/authorize?" + urlencode(
+            {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": state,
+                "scope": "mcp:tools offline_access",
+            }
+        )
+        webbrowser.open(auth_url)
+        httpd.handle_request()
+
+        if captured.get("error"):
+            raise RuntimeError(f"OAuth SSO authorization denied: {captured['error']}")
+        if not captured.get("code") or captured.get("state") != state:
+            raise RuntimeError(
+                f"Did not complete OAuth SSO login within {timeout_seconds}s. Authorize URL: {auth_url}"
+            )
+
+        tok_form = urlencode(
+            {
+                "grant_type": "authorization_code",
+                "code": captured["code"],
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "code_verifier": verifier,
+            }
+        ).encode("utf-8")
+        tok_req = Request(
+            f"{base_url}/oauth/token",
+            data=tok_form,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        )
+        with build_opener().open(tok_req, timeout=20) as resp:
+            tokens = json.loads(resp.read().decode("utf-8"))
+        return {
+            "client_id": client_id,
+            "access_token": str(tokens.get("access_token") or ""),
+            "refresh_token": str(tokens.get("refresh_token") or ""),
+        }
+    finally:
+        httpd.server_close()
+
+
 class CloudAgentClient:
     """
     Pure Python stdlib HTTP client for Capacity Hunter v2 Cloud Run / API Gateway servers.
-    Supports both Passcode session login (CSRF-protected) and gcloud IAM identity tokens.
+    Supports Passcode session login, OAuth 2.1 PKCE Corporate SSO (Google/Okta), and gcloud IAM tokens.
     """
 
     def __init__(self, cfg: dict[str, Any] | None = None) -> None:
@@ -202,10 +318,51 @@ class CloudAgentClient:
         self.owner_email = str(self.cfg.get("owner_email") or "").strip().lower()
         self.access_code = str(self.cfg.get("access_code") or "").strip()
         self.session_cookie = str(self.cfg.get("session_cookie") or "").strip()
+        self.oauth_client_id = str(self.cfg.get("oauth_client_id") or "").strip()
+        self.oauth_access_token = str(self.cfg.get("oauth_access_token") or "").strip()
+        self.oauth_refresh_token = str(self.cfg.get("oauth_refresh_token") or "").strip()
 
     @property
     def is_connected(self) -> bool:
         return bool(self.base_url)
+
+    def _refresh_oauth_token(self) -> str:
+        if not (self.oauth_refresh_token and self.oauth_client_id):
+            raise RuntimeError(
+                "OAuth SSO session expired and no refresh token is stored. "
+                "Call connect_cloud_agent(base_url, auth_type='oauth_sso') to sign in again."
+            )
+        form = urlencode(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": self.oauth_refresh_token,
+                "client_id": self.oauth_client_id,
+            }
+        ).encode("utf-8")
+        req = Request(
+            f"{self.base_url}/oauth/token",
+            data=form,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        )
+        try:
+            with build_opener().open(req, timeout=20) as resp:
+                tokens = json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            raise RuntimeError(
+                f"OAuth SSO token refresh failed (HTTP {exc.code}). Re-run connect_cloud_agent(base_url, auth_type='oauth_sso')."
+            ) from exc
+        new_access = str(tokens.get("access_token") or "")
+        new_refresh = str(tokens.get("refresh_token") or self.oauth_refresh_token)
+        if not new_access:
+            raise RuntimeError("OAuth SSO token refresh did not return an access_token.")
+        self.oauth_access_token = new_access
+        self.oauth_refresh_token = new_refresh
+        updated = dict(self.cfg)
+        updated["oauth_access_token"] = new_access
+        updated["oauth_refresh_token"] = new_refresh
+        save_cloud_config(updated)
+        return new_access
 
     def _login_with_passcode(self) -> str:
         if not (self.owner_email and self.access_code):
@@ -274,6 +431,8 @@ class CloudAgentClient:
 
         if self.auth_type == "iam":
             headers["Authorization"] = f"Bearer {_get_gcloud_id_token(self.base_url)}"
+        elif self.auth_type == "oauth_sso" and self.oauth_access_token:
+            headers["Authorization"] = f"Bearer {self.oauth_access_token}"
         elif self.session_cookie:
             headers["Cookie"] = f"gpu_hunter_session={self.session_cookie}"
 
@@ -312,6 +471,9 @@ class CloudAgentClient:
         status, payload = self._raw_request(method, path, json_body)
         if status == 401 and self.auth_type == "passcode":
             self._login_with_passcode()
+            status, payload = self._raw_request(method, path, json_body)
+        elif status == 401 and self.auth_type == "oauth_sso":
+            self._refresh_oauth_token()
             status, payload = self._raw_request(method, path, json_body)
 
         if status >= 400:
@@ -373,20 +535,37 @@ def connect_cloud_agent(
     access_code: str = "",
     auth_type: str = "passcode",
     project_id: str = "",
+    oauth_access_token: str = "",
+    oauth_refresh_token: str = "",
+    oauth_client_id: str = "",
 ) -> dict[str, Any]:
     """
     Connects the Antigravity Plugin (both Chat MCP and Side-Pane UI) to your deployed Capacity Hunter v2
-    Cloud Run / API Gateway server, unlocking live hunts, 7-day background hunts, Slack/Chat alerts, and proposals.
+    Cloud Run / API Gateway server.
+    Supports:
+      - auth_type='passcode': authorized email + Connector Access Code
+      - auth_type='oauth_sso': OAuth 2.1 + PKCE Corporate Google/Okta SSO (opens browser sign-in, or accepts pre-issued tokens)
+      - auth_type='iam': gcloud identity token (private IAM Cloud Run)
     """
     clean_url = _validate_base_url(base_url)
-    cfg = {
+    resolved_auth = (auth_type or "passcode").strip().lower()
+    cfg: dict[str, Any] = {
         "base_url": clean_url,
-        "auth_type": (auth_type or "passcode").strip().lower(),
+        "auth_type": resolved_auth,
         "owner_email": (owner_email or "").strip().lower(),
         "access_code": (access_code or "").strip(),
         "project_id": (project_id or "").strip(),
         "session_cookie": "",
+        "oauth_client_id": (oauth_client_id or "").strip(),
+        "oauth_access_token": (oauth_access_token or "").strip(),
+        "oauth_refresh_token": (oauth_refresh_token or "").strip(),
     }
+    if resolved_auth == "oauth_sso" and not cfg["oauth_access_token"]:
+        toks = _run_oauth_pkce_browser_login(clean_url)
+        cfg["oauth_client_id"] = toks["client_id"]
+        cfg["oauth_access_token"] = toks["access_token"]
+        cfg["oauth_refresh_token"] = toks["refresh_token"]
+
     client = CloudAgentClient(cfg)
     me = client.request("GET", "/api/me")
     if me.get("default_project") and not cfg["project_id"]:
@@ -398,6 +577,7 @@ def connect_cloud_agent(
     return {
         "connected": True,
         "base_url": clean_url,
+        "auth_type": resolved_auth,
         "server_info": me,
     }
 
@@ -587,6 +767,8 @@ def recommend_gpu_architecture(
                 "est_ondemand_hourly_usd": od_hourly,
                 "est_spot_hourly_usd": spot_hourly,
                 "est_dws_flex_hourly_usd": flex_hourly,
+                "est_cud_1yr_hourly_usd": od_cost["cud_1yr_hourly_usd"],
+                "est_cud_3yr_hourly_usd": od_cost["cud_3yr_hourly_usd"],
                 "cost_breakdown_ondemand": od_cost,
                 "cost_breakdown_spot": spot_cost,
                 "cost_breakdown_dws_flex": flex_cost,
@@ -760,11 +942,12 @@ def hunt_gpu_capacity(
     allow_fallback: bool = True,
     gcs_bucket_region: Optional[str] = None,
     include_capacity_advice: bool = True,
+    project_ids: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
-    Runs a live GPU capacity hunt across GCP zones, checking regional On-Demand & Spot quotas,
-    idle reservations, 48-hour stockout logs, and live Spot Capacity Advisor obtainability scores.
-    Works via your connected Cloud Agent (zero local deps) OR local_adc mode.
+    Runs a live GPU / Cloud TPU / Large CPU capacity hunt across one or multiple GCP projects,
+    checking regional quotas, live TPU Cloud Quotas, idle/shared reservations, 48h stockouts,
+    Spot Capacity Advisor, and live Cloud Billing SKU pricing (Accelerator + vCPU + RAM + 1yr/3yr CUD).
     """
     client = CloudAgentClient()
     if client.is_connected:
@@ -773,6 +956,7 @@ def hunt_gpu_capacity(
             "/api/hunt",
             json_body={
                 "project_id": project_id,
+                "project_ids": project_ids or [],
                 "gpu_type": gpu_type,
                 "gpu_count": gpu_count,
                 "consumption_model": consumption_model,
@@ -881,8 +1065,9 @@ def start_background_hunt(
     check_calendar_mode: bool = True,
     confirm_auto_provision: bool = False,
     project_id: str = "",
+    project_ids: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    """Starts a 1-30 day autonomous background GPU hunt on your connected Capacity Hunter v2 Cloud Agent."""
+    """Starts a 1-30 day autonomous background GPU/TPU hunt on your connected Capacity Hunter v2 Cloud Agent."""
     client = CloudAgentClient()
     if not client.is_connected:
         return _not_connected_payload("start_background_hunt")
@@ -891,6 +1076,7 @@ def start_background_hunt(
         "/api/missions",
         json_body={
             "project_id": project_id,
+            "project_ids": project_ids or [],
             "gpu_type": gpu_type,
             "gpu_count": gpu_count,
             "consumption_model": consumption_model,
@@ -965,6 +1151,7 @@ def propose_gpu_provisioning(
     gpu_count: int = 1,
     provisioning_model: str = "DWS_FLEX_START",
     resource_kind: str = "VM_INSTANCE",
+    cluster_name: str = "ai-cluster",
     project_id: str = "",
 ) -> dict[str, Any]:
     """Creates a locked $0 AWAITING_APPROVAL provisioning proposal on your connected Cloud Agent."""
@@ -981,6 +1168,7 @@ def propose_gpu_provisioning(
             "gpu_count": gpu_count,
             "provisioning_model": provisioning_model,
             "resource_kind": resource_kind,
+            "cluster_name": cluster_name,
         },
     )
     return res.get("result", res)
@@ -994,16 +1182,35 @@ def list_my_requests() -> dict[str, Any]:
     return client.request("GET", "/api/requests")
 
 
-def configure_chat_webhook(webhook_url: str = "", send_test: bool = True) -> dict[str, Any]:
-    """Connects (or disconnects) a Slack or Google Chat webhook on your connected Cloud Agent."""
+def configure_chat_webhook(
+    webhook_url: str = "",
+    channel: str = "auto",
+    webhook_secret: str = "",
+    send_test: bool = True,
+) -> dict[str, Any]:
+    """Connects (or disconnects) a Slack, Google Chat, Microsoft Teams, or HMAC-signed Custom Webhook."""
     client = CloudAgentClient()
     if not client.is_connected:
         return _not_connected_payload("configure_chat_webhook")
     res = client.request(
         "POST",
         "/api/notifications/google-chat",
-        json_body={"webhook_url": webhook_url, "channel": "auto", "send_test": send_test},
+        json_body={
+            "webhook_url": webhook_url,
+            "channel": channel,
+            "webhook_secret": webhook_secret,
+            "send_test": send_test,
+        },
     )
+    return res.get("result", res)
+
+
+def get_enterprise_governance_status() -> dict[str, Any]:
+    """Returns effective RBAC role, org FinOps burn vs cap, 4-eyes policy, target projects, provisioning profile, and Vertex AI cost."""
+    client = CloudAgentClient()
+    if not client.is_connected:
+        return _not_connected_payload("get_enterprise_governance_status")
+    res = client.request("GET", "/api/governance/status")
     return res.get("result", res)
 
 
@@ -1029,7 +1236,7 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
                 "base_url": {"type": "string", "description": "Deployed Capacity Hunter v2 Web/Gateway URL (https://...)"},
                 "owner_email": {"type": "string", "description": "Authorized user email"},
                 "access_code": {"type": "string", "description": "Connector Access Code / passcode"},
-                "auth_type": {"type": "string", "enum": ["passcode", "iam"], "default": "passcode"},
+                "auth_type": {"type": "string", "enum": ["passcode", "oauth_sso", "iam"], "default": "passcode"},
                 "project_id": {"type": "string", "description": "Optional default GCP project ID"},
             },
             "required": ["base_url"],
@@ -1093,6 +1300,7 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "project_id": {"type": "string", "default": ""},
+                "project_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of GCP project IDs for parallel multi-project hunting (or ['ALL'] for all configured org projects)"},
                 "gpu_type": {"type": "string", "enum": GPU_ENUM, "default": "nvidia-h100-80gb"},
                 "gpu_count": {"type": "integer", "default": 8},
                 "consumption_model": {"type": "string", "enum": ["ANY", "ON_DEMAND", "SPOT", "DWS_FLEX_START", "RESERVATION"], "default": "ANY"},
@@ -1125,7 +1333,7 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
     {
         "name": "start_background_hunt",
         "description": (
-            "Starts a 1-30 day autonomous background GPU hunt on your Cloud Run + Cloud Scheduler v2 agent. "
+            "Starts a 1-30 day autonomous background GPU/TPU hunt on your Cloud Run + Cloud Scheduler v2 agent. "
             "Defaults to safe $0 NOTIFY_AND_PROPOSE mode."
         ),
         "inputSchema": {
@@ -1138,7 +1346,7 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
                 "duration_days": {"type": "integer", "default": 7},
                 "poll_interval_minutes": {"type": "integer", "default": 5},
                 "action_mode": {"type": "string", "enum": ["NOTIFY_ONLY", "NOTIFY_AND_PROPOSE", "AUTO_PROVISION"], "default": "NOTIFY_AND_PROPOSE"},
-                "resource_kind": {"type": "string", "enum": ["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE"], "default": "VM_INSTANCE"},
+                "resource_kind": {"type": "string", "enum": ["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE", "GKE_NODE_POOL", "FUTURE_RESERVATION"], "default": "VM_INSTANCE"},
                 "max_hourly_usd": {"type": "number"},
                 "min_spot_obtainability": {"type": "number", "default": 0.4},
                 "preferred_zones": {"type": "array", "items": {"type": "string"}},
@@ -1146,6 +1354,7 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
                 "check_calendar_mode": {"type": "boolean", "default": True},
                 "confirm_auto_provision": {"type": "boolean", "default": False},
                 "project_id": {"type": "string", "default": ""},
+                "project_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of GCP project IDs for parallel multi-project background hunting (or ['ALL'])"},
             },
         },
         "handler": start_background_hunt,
@@ -1207,7 +1416,7 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
     },
     {
         "name": "propose_gpu_provisioning",
-        "description": "Creates a locked $0 AWAITING_APPROVAL provisioning proposal on your connected Cloud Agent.",
+        "description": "Creates a locked $0 AWAITING_APPROVAL provisioning proposal (VM, Reservation, TPU, GKE Node Pool, or Future Reservation).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1215,7 +1424,8 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
                 "gpu_type": {"type": "string", "enum": GPU_ENUM},
                 "gpu_count": {"type": "integer", "default": 1},
                 "provisioning_model": {"type": "string", "enum": ["ON_DEMAND", "SPOT", "DWS_FLEX_START"], "default": "DWS_FLEX_START"},
-                "resource_kind": {"type": "string", "enum": ["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE"], "default": "VM_INSTANCE"},
+                "resource_kind": {"type": "string", "enum": ["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE", "GKE_NODE_POOL", "FUTURE_RESERVATION"], "default": "VM_INSTANCE"},
+                "cluster_name": {"type": "string", "default": "ai-cluster"},
                 "project_id": {"type": "string", "default": ""},
             },
             "required": ["zone", "gpu_type"],
@@ -1230,15 +1440,23 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
     },
     {
         "name": "configure_chat_webhook",
-        "description": "Connects (or disconnects) a Slack or Google Chat incoming webhook for background hunt notifications.",
+        "description": "Connects (or disconnects) a Slack, Google Chat, Microsoft Teams, or HMAC-SHA256 Custom Webhook for background alerts.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "webhook_url": {"type": "string", "default": ""},
+                "channel": {"type": "string", "enum": ["auto", "slack", "google_chat", "teams", "custom_webhook"], "default": "auto"},
+                "webhook_secret": {"type": "string", "default": ""},
                 "send_test": {"type": "boolean", "default": True},
             },
         },
         "handler": configure_chat_webhook,
+    },
+    {
+        "name": "get_enterprise_governance_status",
+        "description": "Returns your RBAC role, org FinOps hourly burn vs cap, 4-eyes peer approval threshold, configured multi-project targets, provisioning profile, and Vertex AI self-cost.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "handler": get_enterprise_governance_status,
     },
 ]
 

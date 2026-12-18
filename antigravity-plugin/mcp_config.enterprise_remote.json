@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "capacity-hunter-enterprise": {
+      "url": "https://YOUR_GATEWAY_HOST.gateway.dev/mcp",
+      "transport": "streamable-http",
+      "description": "Direct Zero-Trust Enterprise Remote MCP (OAuth 2.1 + Corporate Google/Okta SSO). Zero local Python process and zero developer credentials stored on laptops."
+    }
+  }
+}

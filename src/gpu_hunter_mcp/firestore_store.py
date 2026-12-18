@@ -203,8 +203,9 @@ class FirestoreStore:
         request_id: str,
         owner_email: str,
         call_source: str = "web_ui",
+        allow_peer_approval: bool = False,
     ) -> dict[str, Any]:
-        """Atomically validates ownership & flips AWAITING_APPROVAL -> PROVISIONING to prevent double-provisioning."""
+        """Atomically validates ownership (or 4-eyes peer approval) & flips AWAITING_APPROVAL -> PROVISIONING."""
         ref = self.client.collection("reservation_requests").document(request_id)
         transaction = self.client.transaction()
 
@@ -214,7 +215,8 @@ class FirestoreStore:
             if not snap.exists:
                 raise KeyError(f"Request '{request_id}' not found.")
             data = snap.to_dict()
-            if data.get("owner_email", "").lower() != owner_email.lower():
+            is_peer = data.get("owner_email", "").lower() != owner_email.lower()
+            if is_peer and not allow_peer_approval:
                 raise PermissionError(f"Request '{request_id}' belongs to a different user.")
             if data.get("status") != "AWAITING_APPROVAL":
                 raise ValueError(f"Request '{request_id}' cannot be approved from status '{data.get('status')}'.")
@@ -223,7 +225,7 @@ class FirestoreStore:
                 data.get("status_history"),
                 status="PROVISIONING",
                 actor=owner_email.lower(),
-                note=f"Approved via {call_source}",
+                note=f"{'Peer-approved' if is_peer else 'Approved'} via {call_source}",
             )
             updates = {
                 "status": "PROVISIONING",
@@ -591,16 +593,26 @@ class FirestoreStore:
         return updated
 
     def get_user_notification_settings(self, owner_email: str) -> dict[str, Any]:
-        """Returns per-user notification channel settings (Slack & Google Chat Incoming Webhooks)."""
+        """Returns per-user notification channel settings (Slack, Google Chat, MS Teams, Custom Webhook)."""
         owner = owner_email.strip().lower()
         snap = self.client.collection("user_notification_settings").document(owner).get()
         if not snap.exists:
-            return {"owner_email": owner, "google_chat_webhook_url": "", "slack_webhook_url": ""}
+            return {
+                "owner_email": owner,
+                "google_chat_webhook_url": "",
+                "slack_webhook_url": "",
+                "teams_webhook_url": "",
+                "custom_webhook_url": "",
+                "custom_webhook_secret": "",
+            }
         data = snap.to_dict() or {}
         return {
             "owner_email": owner,
             "google_chat_webhook_url": str(data.get("google_chat_webhook_url") or "").strip(),
             "slack_webhook_url": str(data.get("slack_webhook_url") or "").strip(),
+            "teams_webhook_url": str(data.get("teams_webhook_url") or "").strip(),
+            "custom_webhook_url": str(data.get("custom_webhook_url") or "").strip(),
+            "custom_webhook_secret": str(data.get("custom_webhook_secret") or "").strip(),
             "updated_at": data.get("updated_at"),
         }
 
@@ -610,6 +622,9 @@ class FirestoreStore:
         *,
         google_chat_webhook_url: str | None = None,
         slack_webhook_url: str | None = None,
+        teams_webhook_url: str | None = None,
+        custom_webhook_url: str | None = None,
+        custom_webhook_secret: str | None = None,
     ) -> dict[str, Any]:
         """Saves per-user notification settings in Firestore."""
         owner = owner_email.strip().lower()
@@ -618,7 +633,126 @@ class FirestoreStore:
             current["google_chat_webhook_url"] = google_chat_webhook_url.strip()
         if slack_webhook_url is not None:
             current["slack_webhook_url"] = slack_webhook_url.strip()
+        if teams_webhook_url is not None:
+            current["teams_webhook_url"] = teams_webhook_url.strip()
+        if custom_webhook_url is not None:
+            current["custom_webhook_url"] = custom_webhook_url.strip()
+        if custom_webhook_secret is not None:
+            current["custom_webhook_secret"] = custom_webhook_secret.strip()
         current["owner_email"] = owner
         current["updated_at"] = _now_iso()
         self.client.collection("user_notification_settings").document(owner).set(current)
         return current
+
+    def record_zone_capacity_observation(
+        self,
+        *,
+        zone: str,
+        gpu_type: str,
+        matched: bool,
+        score: int,
+        utc_hour: int,
+    ) -> None:
+        """Records a lightweight hourly hit/miss rollup for historical capacity memory & predictive Vertex AI."""
+        doc_id = f"{gpu_type}__{zone}".replace("/", "_")
+        ref = self.client.collection("zone_capacity_stats").document(doc_id)
+        try:
+            snap = ref.get()
+            data = snap.to_dict() if snap.exists else {}
+            hourly = dict(data.get("hourly_stats") or {})
+            h_key = f"{int(utc_hour):02d}"
+            bucket = dict(hourly.get(h_key) or {"checks": 0, "hits": 0})
+            bucket["checks"] = int(bucket.get("checks", 0)) + 1
+            if matched:
+                bucket["hits"] = int(bucket.get("hits", 0)) + 1
+            hourly[h_key] = bucket
+            ref.set(
+                {
+                    "zone": zone,
+                    "gpu_type": gpu_type,
+                    "total_checks": int(data.get("total_checks", 0)) + 1,
+                    "total_hits": int(data.get("total_hits", 0)) + (1 if matched else 0),
+                    "last_score": int(score),
+                    "hourly_stats": hourly,
+                    "updated_at": _now_iso(),
+                },
+                merge=True,
+            )
+        except Exception:
+            pass
+
+    def get_zone_capacity_history(self, gpu_type: str, limit: int = 8) -> list[dict[str, Any]]:
+        """Returns historical capacity hit rates by zone and best UTC hour for a GPU/TPU family."""
+        try:
+            snaps = (
+                self.client.collection("zone_capacity_stats")
+                .where("gpu_type", "==", gpu_type)
+                .limit(limit)
+                .stream()
+            )
+            results: list[dict[str, Any]] = []
+            for snap in snaps:
+                d = snap.to_dict() or {}
+                total = max(1, int(d.get("total_checks") or 0))
+                hits = int(d.get("total_hits") or 0)
+                hourly = d.get("hourly_stats") or {}
+                best_hour = None
+                best_rate = -1.0
+                for hk, hv in hourly.items():
+                    c = max(1, int((hv or {}).get("checks") or 0))
+                    rate = float((hv or {}).get("hits") or 0) / c
+                    if rate > best_rate:
+                        best_rate = rate
+                        best_hour = hk
+                results.append(
+                    {
+                        "zone": d.get("zone"),
+                        "gpu_type": d.get("gpu_type"),
+                        "total_checks": int(d.get("total_checks") or 0),
+                        "hit_rate_pct": round((hits / total) * 100.0, 1),
+                        "best_utc_hour": f"{best_hour}:00Z" if best_hour is not None else None,
+                    }
+                )
+            results.sort(key=lambda x: (-x["hit_rate_pct"], -x["total_checks"]))
+            return results
+        except Exception:
+            return []
+
+    def record_vertex_ai_usage(self, model: str, trigger_reason: str) -> None:
+        """Tracks monthly Vertex AI escalation call count for FinOps self-cost observability."""
+        month_key = _now_utc().strftime("%Y-%m")
+        ref = self.client.collection("system_telemetry").document(f"vertex_ai_{month_key}")
+        try:
+            snap = ref.get()
+            data = snap.to_dict() if snap.exists else {}
+            calls = int(data.get("escalations_count") or 0) + 1
+            ref.set(
+                {
+                    "month": month_key,
+                    "escalations_count": calls,
+                    "last_model": model,
+                    "last_trigger_reason": trigger_reason,
+                    "updated_at": _now_iso(),
+                },
+                merge=True,
+            )
+        except Exception:
+            pass
+
+    def get_vertex_ai_usage_summary(self) -> dict[str, Any]:
+        month_key = _now_utc().strftime("%Y-%m")
+        try:
+            snap = self.client.collection("system_telemetry").document(f"vertex_ai_{month_key}").get()
+            if not snap.exists:
+                return {"month": month_key, "escalations_count": 0, "est_monthly_cost_usd": 0.0}
+            data = snap.to_dict() or {}
+            calls = int(data.get("escalations_count") or 0)
+            return {
+                "month": month_key,
+                "escalations_count": calls,
+                "est_monthly_cost_usd": round(calls * 0.0012, 4),
+                "last_model": data.get("last_model", ""),
+                "updated_at": data.get("updated_at"),
+            }
+        except Exception:
+            return {"month": month_key, "escalations_count": 0, "est_monthly_cost_usd": 0.0}

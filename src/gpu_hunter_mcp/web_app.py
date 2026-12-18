@@ -13,16 +13,21 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from gpu_hunter_mcp.auth_context import CURRENT_AUTH_EMAIL, CURRENT_CALL_SOURCE, resolve_user_email
 from gpu_hunter_mcp.background_worker import run_worker_tick
 from gpu_hunter_mcp.firestore_store import summarize_missions, summarize_requests
+from gpu_hunter_mcp.governance import get_user_role
 from gpu_hunter_mcp.mcp_client_bridge import call_mcp_tool, format_exception_chain
 from gpu_hunter_mcp.mcp_server import get_firestore_store, is_chat_approval_allowed, mcp
 from gpu_hunter_mcp.notifier import (
+    deliver_signed_custom_webhook,
     detect_and_validate_chat_webhook_url,
     get_email_config_status,
     get_notification_channels_status,
     resolve_google_chat_webhook,
     resolve_slack_webhook,
+    resolve_teams_webhook,
     send_and_log_google_chat,
     send_and_log_slack,
+    send_and_log_teams,
+    validate_custom_webhook_url,
 )
 from gpu_hunter_mcp.oauth_provider import (
     SESSION_COOKIE_NAME,
@@ -60,6 +65,7 @@ from gpu_hunter_mcp.schemas import (
     StartBackgroundHuntInput,
     TestEmailInput,
     UpdateBackgroundHuntInput,
+    UserRoleInput,
 )
 
 
@@ -274,6 +280,7 @@ async def api_me(request: Request) -> dict[str, Any]:
     user_email = resolve_user_email(request)
     return {
         "email": user_email,
+        "role": get_user_role(user_email),
         "version": "2.0.0",
         "is_admin": is_admin_email(user_email),
         "default_project": os.getenv("GOOGLE_CLOUD_PROJECT", ""),
@@ -318,6 +325,7 @@ def _build_allowed_users_payload() -> dict[str, Any]:
         has_personal = bool(isinstance(pw_entry, dict) and pw_entry.get("hash"))
         users.append({
             "email": email,
+            "role": get_user_role(email),
             "is_admin": is_adm,
             "removable": not is_adm,
             "source": source,
@@ -397,6 +405,31 @@ async def api_rotate_allowed_user_code(req: AllowedUserInput, request: Request) 
         return JSONResponse(status_code=200, content=payload, headers={"Cache-Control": "no-store"})
     except BaseException as exc:
         raise HTTPException(status_code=500, detail=f"Failed to rotate user access code: {format_exception_chain(exc)}") from exc
+
+
+@app.post("/api/admin/allowed-users/role")
+async def api_set_allowed_user_role(req: UserRoleInput, request: Request) -> dict[str, Any]:
+    caller = _require_admin(request)
+    target = req.email.strip().lower()
+    if not is_valid_email(target):
+        raise HTTPException(status_code=400, detail=f"Invalid email address: '{req.email.strip()}'.")
+    if is_admin_email(target) and req.role != "ADMIN":
+        raise HTTPException(status_code=400, detail=f"Cannot demote the primary deployer/admin account '{target}'.")
+    try:
+        get_oauth_store().set_user_role(target, req.role, actor_email=caller)
+        return {"email": target, "role": req.role, **_build_allowed_users_payload()}
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to update user role: {format_exception_chain(exc)}") from exc
+
+
+@app.get("/api/governance/status")
+async def api_governance_status(request: Request) -> dict[str, Any]:
+    owner = resolve_user_email(request)
+    try:
+        result = await call_mcp_tool("get_enterprise_governance_status", {"owner_email": owner})
+        return {"result": result}
+    except BaseException as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load governance status: {format_exception_chain(exc)}") from exc
 
 
 @app.post("/api/admin/allowed-users/remove")
@@ -775,7 +808,7 @@ async def api_get_notification_settings(request: Request) -> dict[str, Any]:
 
 @app.post("/api/notifications/google-chat")
 async def api_configure_chat_webhook(req: GoogleChatWebhookInput, request: Request) -> dict[str, Any]:
-    """Saves or disconnects a Slack or Google Chat Incoming Webhook (auto-detected by URL host)."""
+    """Saves or disconnects Slack, Google Chat, Microsoft Teams, or HMAC-signed Custom Webhooks."""
     owner = resolve_user_email(request)
     raw_url = (req.webhook_url or "").strip()
     channel = (req.channel or "auto").lower()
@@ -786,8 +819,19 @@ async def api_configure_chat_webhook(req: GoogleChatWebhookInput, request: Reque
             store.save_user_notification_settings(owner, slack_webhook_url="")
         elif channel == "google_chat":
             store.save_user_notification_settings(owner, google_chat_webhook_url="")
+        elif channel == "teams":
+            store.save_user_notification_settings(owner, teams_webhook_url="")
+        elif channel == "custom_webhook":
+            store.save_user_notification_settings(owner, custom_webhook_url="", custom_webhook_secret="")
         else:
-            store.save_user_notification_settings(owner, slack_webhook_url="", google_chat_webhook_url="")
+            store.save_user_notification_settings(
+                owner,
+                slack_webhook_url="",
+                google_chat_webhook_url="",
+                teams_webhook_url="",
+                custom_webhook_url="",
+                custom_webhook_secret="",
+            )
         return {
             "result": {
                 "configured": False,
@@ -797,16 +841,48 @@ async def api_configure_chat_webhook(req: GoogleChatWebhookInput, request: Reque
             }
         }
 
+    if channel == "custom_webhook":
+        try:
+            clean_url = validate_custom_webhook_url(raw_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store = get_firestore_store()
+        secret = (req.webhook_secret or "").strip()
+        store.save_user_notification_settings(
+            owner,
+            custom_webhook_url=clean_url,
+            custom_webhook_secret=secret,
+        )
+        test_res = None
+        if req.send_test:
+            test_res = deliver_signed_custom_webhook(
+                webhook_url=clean_url,
+                hmac_secret=secret,
+                event_type="TEST",
+                headline="Capacity Hunter HMAC-SHA256 Webhook Connected",
+                summary="Test event from Capacity Hunter enterprise automation webhook.",
+                facts=[("Account", owner), ("Signed", "Yes (HMAC-SHA256)" if secret else "No")],
+                next_steps=["Verify X-Capacity-Hunter-Signature header on your receiver."],
+            )
+        return {
+            "result": {
+                "configured": True,
+                "channel": "custom_webhook",
+                "notification_channels": get_notification_channels_status(store, owner),
+                "test_delivery": test_res,
+            }
+        }
+
     try:
         detected, _ = detect_and_validate_chat_webhook_url(raw_url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    tool_name = (
-        "configure_slack_notifications"
-        if detected == "slack"
-        else "configure_google_chat_notifications"
-    )
+    tool_name = {
+        "slack": "configure_slack_notifications",
+        "google_chat": "configure_google_chat_notifications",
+        "teams": "configure_teams_notifications",
+    }[detected]
     try:
         result = await call_mcp_tool(
             tool_name,
@@ -821,15 +897,16 @@ async def api_configure_chat_webhook(req: GoogleChatWebhookInput, request: Reque
 
 @app.post("/api/alerts/test-google-chat")
 async def api_test_chat_bot(request: Request) -> dict[str, Any]:
-    """Sends a test bot card to whichever chat channel(s) are connected (Slack and/or Google Chat)."""
+    """Sends a test bot card to whichever chat channel(s) are connected (Slack, Google Chat, and/or MS Teams)."""
     owner = resolve_user_email(request)
     store = get_firestore_store()
     slack_url, _ = resolve_slack_webhook(store, owner)
     gchat_url, _ = resolve_google_chat_webhook(store, owner)
-    if not slack_url and not gchat_url:
+    teams_url, _ = resolve_teams_webhook(store, owner)
+    if not slack_url and not gchat_url and not teams_url:
         raise HTTPException(
             status_code=400,
-            detail="No Slack or Google Chat webhook is connected yet. Paste a webhook URL in Step 1 first.",
+            detail="No Slack, Google Chat, or Microsoft Teams webhook is connected yet. Paste a webhook URL first.",
         )
 
     deliveries: list[dict[str, Any]] = []
@@ -869,6 +946,25 @@ async def api_test_chat_bot(request: Request) -> dict[str, Any]:
                     ],
                     next_steps=[
                         "Start a 7-day background hunt in Tab 3 (Background Hunts) or ask Claude.",
+                    ],
+                )
+            )
+        if teams_url:
+            deliveries.append(
+                send_and_log_teams(
+                    store=store,
+                    owner_email=owner,
+                    webhook_url=teams_url,
+                    event_type="TEST",
+                    headline="Test Alert from Capacity Hunter Bot",
+                    summary="If you can read this in Microsoft Teams, your autonomous GPU/TPU hunting bot is working!",
+                    facts=[
+                        ("Account", owner),
+                        ("Channel", "Microsoft Teams Adaptive Card"),
+                        ("Scheduler", "Checks every 5 minutes in the background"),
+                    ],
+                    next_steps=[
+                        "Start a 7-day background hunt in Antigravity, Claude, or the Web Dashboard.",
                     ],
                 )
             )

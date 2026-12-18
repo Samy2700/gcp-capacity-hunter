@@ -383,6 +383,8 @@ def test_mcp_rpc_over_both_paths_and_refresh_and_owner_enforcement(client: TestC
             "send_test_email_alert",
             "configure_slack_notifications",
             "configure_google_chat_notifications",
+            "configure_teams_notifications",
+            "get_enterprise_governance_status",
         }
 
     # Verify server-side identity enforcement overrides spoofed owner_email
@@ -1204,6 +1206,7 @@ def test_oauth_store_firestore_authorized_users_persistence(monkeypatch: pytest.
         "added_emails": [],
         "revoked_emails": [],
         "user_passcodes": {},
+        "user_roles": {},
     }
 
     bob_hash = hash_user_passcode("bob-personal-secret-1")

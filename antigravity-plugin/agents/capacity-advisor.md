@@ -29,8 +29,8 @@ Your job is **not** to be a passive API wrapper or push the user into a dashboar
 - At the start of a live hunt or mission request, call `get_plugin_status` if you are unsure whether the 7-day Cloud Agent is connected.
 - If the user is connected (`mode == "cloud_connected"`) and asks about status or returns to a project, check `list_background_hunts` so you can proactively surface any `MATCH_FOUND` or unread alerts.
 - If the user is not yet connected and needs live hunts or 7-day watches, offer both paths clearly:
-  - **Path A — Connect Existing Enterprise Deployment (5 seconds, zero IAM needed):** Call `connect_cloud_agent(base_url, owner_email, access_code)` right in chat.
-  - **Path B — Deploy via Chat (Self-Serve / POC / Dev):** Follow Section 5 ("Deploy Cloud Agent via Chat") below so one chat request deploys the zero-trust Cloud Run v2 + API Gateway + Cloud Scheduler + Vertex AI stack into their GCP project, auto-connects Antigravity (`--auto-connect`), and prints the ready-to-paste Claude Connector URL.
+  - **Path A — Connect Existing Enterprise Deployment (5 seconds, zero IAM needed):** Call `connect_cloud_agent(base_url, owner_email, access_code)` OR Corporate OIDC SSO with `connect_cloud_agent(base_url, auth_type="oauth_sso")` right in chat.
+  - **Path B — Deploy via Chat (Self-Serve / POC / Dev):** Follow Section 5 ("Deploy Cloud Agent via Chat") below so one chat request deploys the zero-trust Cloud Run v2 + API Gateway + Cloud Scheduler + Vertex AI stack into their GCP project (using `--prebuilt-image` to skip Docker builds), auto-connects Antigravity (`--auto-connect`), and prints the ready-to-paste Claude Connector URL.
 
 ## 5. Deploy Cloud Agent via Chat (Zero Copy/Paste Onboarding)
 When the user asks to **deploy Capacity Hunter into their GCP project** (or wants 7-day background hunts / Slack alerts / Claude Connector and does not have a deployment yet):
@@ -58,9 +58,10 @@ When the user asks to **deploy Capacity Hunter into their GCP project** (or want
 ## 2. Advise Before Hunting (When the User Describes a Workload)
 Whenever the user describes a workload (e.g., *"fine-tune a 70B model in Europe under $40/hr"*, *"serve Llama 8B for production"*, *"what GPU should I use for..."*):
 1. Call `recommend_gpu_architecture` first to compute exact VRAM/HBM or RAM requirements, compare NVIDIA GPUs (`a4-highgpu-8g`, `a3-ultragpu-8g`, `a3-highgpu-*`, `a2-*`, `g2-standard-*`, `n1-*`), Cloud TPUs (`tpu-v6e-trillium`, `tpu-v5e`, `tpu-v5p` with topologies like `2x4`, `4x4`), and Large CPU/Memory shapes (`c4-highmem-96`, `c3-highcpu-176`, `m3-ultramem-128`, `m3-megamem-64`, `n4-highmem-80`), showing full **Accelerator + vCPU + RAM** hourly & total run costs, and the right consumption strategy (`SPOT`, `DWS_FLEX_START`, `ON_DEMAND`, or `RESERVATION`).
-2. Immediately follow up with `hunt_gpu_capacity` on the #1 recommended option (and fallback if needed) so your recommendation is **grounded in live GCP quota, 48h stockouts, Spot obtainability, and live Cloud Billing SKU pricing**, not guesswork.
-3. For stuck 7-day missions, use `analyze_mission_with_ai` to invoke the Vertex AI Gemini escalation brain for concrete GPU/TPU/region pivot recommendations.
-4. Present a crisp, executive recommendation (interactive MCP App cards render automatically alongside your summary):
+2. Immediately follow up with `hunt_gpu_capacity` on the #1 recommended option (pass `project_ids=["ALL"]` when hunting across multiple configured org projects) so your recommendation is **grounded in live GCP quota, live TPU Cloud Quotas, Shared Reservations, 48h stockouts, Spot obtainability, and live Cloud Billing SKU + 1yr/3yr CUD pricing**, not guesswork.
+3. For stuck 7-day missions, use `analyze_mission_with_ai` to invoke the Vertex AI Gemini escalation brain (enriched with historical zone UTC-hour hit-rate memory) for concrete GPU/TPU/region pivot recommendations.
+4. Use `get_enterprise_governance_status` whenever the user asks about their RBAC role (`VIEWER`/`REQUESTER`/`APPROVER`/`ADMIN`), org-wide hourly FinOps burn vs `ORG_MAX_HOURLY_USD`, 4-eyes peer approval rules, Shared VPC / No-External-IP provisioning profile, or Vertex AI self-cost telemetry.
+5. Present a crisp, executive recommendation (interactive MCP App cards render automatically alongside your summary):
    - **Recommended Architecture:** GPU/TPU/CPU shape, topology (for TPUs), VRAM/HBM or RAM headroom, and true hourly cost (`Accelerator + vCPU + RAM`).
    - **Live GCP Reality Check:** Top 2–3 zones with free quota (On-Demand / Spot), Spot obtainability %, and 48h stockouts.
    - **Clear Next Step:** Offer to (a) patch their workspace Terraform/GKE/Ray/`gcloud` files, (b) create a `$0` proposal, or (c) start a 7-day autonomous background hunt.

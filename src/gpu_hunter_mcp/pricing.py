@@ -53,6 +53,8 @@ _SPOT_DISCOUNT_BY_CATEGORY: dict[str, float] = {
 }
 
 _FLEX_START_DISCOUNT = 0.62
+_CUD_1YR_DISCOUNT = 0.63
+_CUD_3YR_DISCOUNT = 0.45
 
 _CACHE_LOCK = threading.Lock()
 # Cache key: service_id -> {"fetched_at": float, "skus": list[dict]}
@@ -339,11 +341,32 @@ def estimate_hourly_cost(
     total_hourly = round(accel_hourly + vcpu_hourly + ram_hourly, 2)
     pricing_source = "live_cloud_billing_api" if live_hits > 0 else "static_fallback"
 
+    # Compute On-Demand baseline for 1-Year and 3-Year CUD (Committed Use Discount) comparison
+    if is_spot or is_flex:
+        base_mult = mult
+        if spec.resource_category == "CPU_MEM":
+            od_accel = 0.0
+        else:
+            od_accel = round(spec.hourly_ondemand_usd * base_mult * shape.total_gpus, 2)
+        if spec.resource_category == "TPU" or (vcpus_total == 0 and ram_gb_total == 0):
+            od_host = 0.0
+        else:
+            b_vcpu, b_ram = _STATIC_HOST_RATES_US.get(spec.machine_series, (0.0340, 0.0045))
+            od_host = round((b_vcpu * vcpus_total + b_ram * ram_gb_total) * base_mult, 2)
+        od_baseline = round(od_accel + od_host, 2)
+    else:
+        od_baseline = total_hourly
+
+    cud_1yr_hourly = round(od_baseline * _CUD_1YR_DISCOUNT, 2)
+    cud_3yr_hourly = round(od_baseline * _CUD_3YR_DISCOUNT, 2)
+
     return {
         "total_hourly_usd": total_hourly,
         "accelerator_hourly_usd": accel_hourly,
         "vcpu_hourly_usd": vcpu_hourly,
         "ram_hourly_usd": ram_hourly,
+        "cud_1yr_hourly_usd": cud_1yr_hourly,
+        "cud_3yr_hourly_usd": cud_3yr_hourly,
         "vcpus_total": vcpus_total,
         "ram_gb_total": ram_gb_total,
         "region": region,

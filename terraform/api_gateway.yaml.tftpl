@@ -246,6 +246,32 @@ paths:
       responses:
         "200":
           description: OK
+  /api/admin/allowed-users/role:
+    post:
+      summary: Assign Enterprise RBAC Role (VIEWER/REQUESTER/APPROVER/ADMIN) (Admin)
+      operationId: apiAdminAllowedUsersRole
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiAdminAllowedUsersRoleOptions
+      responses:
+        "200":
+          description: OK
+  /api/governance/status:
+    get:
+      summary: Enterprise Governance, RBAC, FinOps Cap, and Vertex AI Telemetry Status
+      operationId: apiGovernanceStatus
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiGovernanceStatusOptions
+      responses:
+        "200":
+          description: OK
   /api/hunt:
     post:
       summary: Run GPU Capacity Hunt

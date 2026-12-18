@@ -10,6 +10,11 @@ import httpx
 
 from gpu_hunter_mcp.catalog import GPU_CATALOG, resolve_machine_shape
 from gpu_hunter_mcp.gcp_collector import run_gpu_hunt
+from gpu_hunter_mcp.governance import (
+    build_future_reservation_payload,
+    build_gke_node_pool_payload,
+    get_provisioning_profile,
+)
 from gpu_hunter_mcp.pricing import estimate_hourly_cost
 
 
@@ -23,7 +28,7 @@ def resolve_network_interface(project_id: str, region: str) -> dict[str, str]:
         networks = list(compute_v1.NetworksClient().list(project=project_id))
         if networks:
             return {"network": networks[0].self_link}
-    except GoogleAPIError:
+    except Exception:
         pass
     return {"network": "global/networks/default"}
 
@@ -73,28 +78,57 @@ def build_instance_payload(
         else:
             scheduling["provisioning_model"] = "STANDARD"
 
+    profile = get_provisioning_profile(project_id)
+    effective_net = network_interface
+    if not effective_net:
+        if profile["shared_vpc_subnet"]:
+            effective_net = {"subnetwork": profile["shared_vpc_subnet"]}
+        else:
+            effective_net = {"network": "global/networks/default"}
+    if not profile["disable_external_ip"] and "access_configs" not in effective_net:
+        # Leave default internal-only when disable_external_ip=true; otherwise let VPC default apply
+        pass
+
+    if profile["default_max_run_duration_hours"] > 0 and "max_run_duration" not in scheduling:
+        scheduling["max_run_duration"] = {"seconds": int(profile["default_max_run_duration_hours"] * 3600)}
+
+    boot_disk: dict[str, Any] = {
+        "boot": True,
+        "auto_delete": True,
+        "initialize_params": {
+            "source_image": profile["default_vm_image"],
+            "disk_size_gb": 100,
+        },
+    }
+    if profile["vm_kms_key_name"]:
+        boot_disk["disk_encryption_key"] = {"kms_key_name": profile["vm_kms_key_name"]}
+
+    labels = {
+        "managed-by": "capacity-hunter-mcp",
+        "provisioning-model": provisioning_model.lower(),
+        **profile["finops_labels"],
+    }
+
     payload: dict[str, Any] = {
         "name": name,
         "machine_type": f"zones/{zone}/machineTypes/{shape.machine_type}",
-        "disks": [
-            {
-                "boot": True,
-                "auto_delete": True,
-                "initialize_params": {
-                    "source_image": "projects/debian-cloud/global/images/family/debian-12",
-                    "disk_size_gb": 100,
-                },
-            }
-        ],
-        "network_interfaces": [network_interface or {"network": "global/networks/default"}],
+        "disks": [boot_disk],
+        "network_interfaces": [effective_net],
         "scheduling": scheduling,
         "shielded_instance_config": {
             "enable_secure_boot": True,
             "enable_vtpm": True,
             "enable_integrity_monitoring": True,
         },
-        "labels": {"managed-by": "capacity-hunter-mcp", "provisioning-model": provisioning_model.lower()},
+        "labels": labels,
     }
+    if profile["vm_service_account"]:
+        payload["service_accounts"] = [
+            {
+                "email": profile["vm_service_account"],
+                "scopes": ["https://www.googleapis.com/auth/cloud-platform"],
+            }
+        ]
 
     if shape.attach_guest_accelerators:
         payload["guest_accelerators"] = [
@@ -199,20 +233,21 @@ def build_provisioning_proposal(
     gpu_type: str,
     gpu_count: int,
     provisioning_model: Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"],
-    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE"],
+    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE", "GKE_NODE_POOL", "FUTURE_RESERVATION"],
     owner_email: str,
+    cluster_name: str = "ai-cluster",
 ) -> dict[str, Any]:
     """
     Validates quota & zone support and constructs an immutable AWAITING_APPROVAL proposal.
-    Supports NVIDIA GPUs, Cloud TPUs (v5e/v5p/v6e via QueuedResource), and Large CPU/RAM VMs,
-    with full Cloud Billing SKU cost breakdown (Accelerator + vCPU + RAM).
+    Supports NVIDIA GPUs, Cloud TPUs (QueuedResource), Large CPU/RAM VMs, GKE Node Pools,
+    and Future Reservations, with full Cloud Billing SKU cost breakdown (Accelerator + vCPU + RAM).
     """
     spec = GPU_CATALOG.get(gpu_type)
     if not spec:
         raise ValueError(f"Unsupported gpu_type '{gpu_type}'.")
 
     effective_kind: str = resource_kind
-    if spec.resource_category == "TPU":
+    if spec.resource_category == "TPU" and resource_kind not in ("GKE_NODE_POOL", "FUTURE_RESERVATION"):
         effective_kind = "TPU_QUEUED_RESOURCE"
     elif resource_kind == "RESERVATION" and provisioning_model != "ON_DEMAND":
         raise ValueError(
@@ -222,7 +257,23 @@ def build_provisioning_proposal(
 
     shape = resolve_machine_shape(spec, gpu_count)
     region = zone.rsplit("-", 1)[0]
-    if effective_kind == "TPU_QUEUED_RESOURCE":
+    if effective_kind == "GKE_NODE_POOL":
+        gcp_payload = build_gke_node_pool_payload(
+            project_id=project_id,
+            zone=zone,
+            gpu_type=gpu_type,
+            gpu_count=gpu_count,
+            provisioning_model=provisioning_model,
+            cluster_name=cluster_name,
+        )
+    elif effective_kind == "FUTURE_RESERVATION":
+        gcp_payload = build_future_reservation_payload(
+            project_id=project_id,
+            zone=zone,
+            gpu_type=gpu_type,
+            gpu_count=gpu_count,
+        )
+    elif effective_kind == "TPU_QUEUED_RESOURCE":
         gcp_payload = build_tpu_queued_resource_payload(
             project_id=project_id,
             zone=zone,
@@ -233,7 +284,12 @@ def build_provisioning_proposal(
     elif effective_kind == "RESERVATION":
         gcp_payload = build_reservation_payload(zone=zone, gpu_type=gpu_type, gpu_count=gpu_count)
     else:
-        net_iface = resolve_network_interface(project_id=project_id, region=region)
+        profile = get_provisioning_profile(project_id)
+        net_iface = (
+            {"subnetwork": profile["shared_vpc_subnet"]}
+            if profile["shared_vpc_subnet"]
+            else resolve_network_interface(project_id=project_id, region=region)
+        )
         gcp_payload = build_instance_payload(
             project_id=project_id,
             zone=zone,
@@ -305,6 +361,50 @@ def execute_gcp_provisioning(
     payload = doc["gcp_payload"]
 
     try:
+        if kind == "GKE_NODE_POOL":
+            token = _get_cloud_platform_token()
+            parent = payload["parent"]
+            url = f"https://container.googleapis.com/v1/{parent}/nodePools"
+            resp = httpx.post(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json={"nodePool": payload["nodePool"]},
+                timeout=30.0,
+            )
+            if resp.status_code >= 400:
+                return {"ok": False, "status": "FAILED", "error": f"GKE API HTTP {resp.status_code}: {resp.text[:300]}"}
+            op_data = resp.json()
+            return {
+                "ok": True,
+                "status": "PROVISIONING",
+                "pending": True,
+                "operation_name": str(op_data.get("name") or payload["name"]),
+                "gcp_resource_name": payload["name"],
+                "resource_kind": kind,
+                "message": f"GKE NodePool '{payload['name']}' creation submitted in {zone}.",
+            }
+        if kind == "FUTURE_RESERVATION":
+            token = _get_cloud_platform_token()
+            fr_body = {k: v for k, v in payload.items() if k not in ("zone", "project_id")}
+            url = f"https://compute.googleapis.com/compute/beta/projects/{project_id}/zones/{zone}/futureReservations"
+            resp = httpx.post(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json=fr_body,
+                timeout=30.0,
+            )
+            if resp.status_code >= 400:
+                return {"ok": False, "status": "FAILED", "error": f"Future Reservation API HTTP {resp.status_code}: {resp.text[:300]}"}
+            op_data = resp.json()
+            return {
+                "ok": True,
+                "status": "PROVISIONING",
+                "pending": True,
+                "operation_name": str(op_data.get("name") or payload["name"]),
+                "gcp_resource_name": payload["name"],
+                "resource_kind": kind,
+                "message": f"Future Reservation '{payload['name']}' submitted in {zone}.",
+            }
         if kind == "TPU_QUEUED_RESOURCE":
             token = _get_cloud_platform_token()
             qr_id = payload["name"]
@@ -393,6 +493,50 @@ def delete_gcp_resource(doc: dict[str, Any], wait_timeout_seconds: int = 60) -> 
         return {"gcp_deleted": False, "reason": "Missing gcp_resource_name."}
 
     try:
+        if kind == "GKE_NODE_POOL":
+            token = _get_cloud_platform_token()
+            parent = payload["parent"]
+            url = f"https://container.googleapis.com/v1/{parent}/nodePools"
+            resp = httpx.post(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json={"nodePool": payload["nodePool"]},
+                timeout=30.0,
+            )
+            if resp.status_code >= 400:
+                return {"ok": False, "status": "FAILED", "error": f"GKE API HTTP {resp.status_code}: {resp.text[:300]}"}
+            op_data = resp.json()
+            return {
+                "ok": True,
+                "status": "PROVISIONING",
+                "pending": True,
+                "operation_name": str(op_data.get("name") or payload["name"]),
+                "gcp_resource_name": payload["name"],
+                "resource_kind": kind,
+                "message": f"GKE NodePool '{payload['name']}' creation submitted in {zone}.",
+            }
+        if kind == "FUTURE_RESERVATION":
+            token = _get_cloud_platform_token()
+            fr_body = {k: v for k, v in payload.items() if k not in ("zone", "project_id")}
+            url = f"https://compute.googleapis.com/compute/beta/projects/{project_id}/zones/{zone}/futureReservations"
+            resp = httpx.post(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json=fr_body,
+                timeout=30.0,
+            )
+            if resp.status_code >= 400:
+                return {"ok": False, "status": "FAILED", "error": f"Future Reservation API HTTP {resp.status_code}: {resp.text[:300]}"}
+            op_data = resp.json()
+            return {
+                "ok": True,
+                "status": "PROVISIONING",
+                "pending": True,
+                "operation_name": str(op_data.get("name") or payload["name"]),
+                "gcp_resource_name": payload["name"],
+                "resource_kind": kind,
+                "message": f"Future Reservation '{payload['name']}' submitted in {zone}.",
+            }
         if kind == "TPU_QUEUED_RESOURCE":
             token = _get_cloud_platform_token()
             url = f"https://tpu.googleapis.com/v2/projects/{project_id}/locations/{zone}/queuedResources/{name}?force=true"

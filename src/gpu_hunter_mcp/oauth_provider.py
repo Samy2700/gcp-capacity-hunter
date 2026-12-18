@@ -849,20 +849,65 @@ class OAuthStore:
                 "added_emails": list(cfg.get("added_emails") or []),
                 "revoked_emails": list(cfg.get("revoked_emails") or []),
                 "user_passcodes": self._normalize_user_passcodes(cfg.get("user_passcodes")),
+                "user_roles": dict(cfg.get("user_roles") or {}),
                 "updated_at": cfg.get("updated_at"),
                 "updated_by": cfg.get("updated_by"),
             }
         snap = self.client.collection("app_config").document("authorized_users").get()
         if not snap.exists:
-            return {"added_emails": [], "revoked_emails": [], "user_passcodes": {}}
+            return {"added_emails": [], "revoked_emails": [], "user_passcodes": {}, "user_roles": {}}
         data = snap.to_dict() or {}
+        raw_roles = data.get("user_roles") or {}
+        norm_roles = {
+            str(k).strip().lower(): str(v).strip().upper()
+            for k, v in raw_roles.items()
+            if isinstance(k, str) and str(k).strip() and str(v).strip().upper() in ("VIEWER", "REQUESTER", "APPROVER", "ADMIN")
+        }
         return {
             "added_emails": [str(e).strip().lower() for e in (data.get("added_emails") or []) if str(e).strip()],
             "revoked_emails": [str(e).strip().lower() for e in (data.get("revoked_emails") or []) if str(e).strip()],
             "user_passcodes": self._normalize_user_passcodes(data.get("user_passcodes")),
+            "user_roles": norm_roles,
             "updated_at": data.get("updated_at"),
             "updated_by": data.get("updated_by"),
         }
+
+    def set_user_role(self, email: str, role: str, actor_email: str = "") -> dict[str, Any]:
+        """Persists an explicit RBAC role (VIEWER | REQUESTER | APPROVER | ADMIN) for a user."""
+        global _allowed_emails_cache
+        target = email.strip().lower()
+        norm_role = role.strip().upper()
+        if norm_role not in ("VIEWER", "REQUESTER", "APPROVER", "ADMIN"):
+            raise ValueError(f"Unsupported role '{role}'. Must be VIEWER, REQUESTER, APPROVER, or ADMIN.")
+        actor = actor_email.strip().lower()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        if self.use_memory:
+            roles = dict(self._allowed_users_config.get("user_roles") or {})
+            roles[target] = norm_role
+            self._allowed_users_config = {
+                **self._allowed_users_config,
+                "user_roles": roles,
+                "updated_at": now_iso,
+                "updated_by": actor,
+            }
+            _allowed_emails_cache = None
+            return dict(self._allowed_users_config)
+
+        ref = self.client.collection("app_config").document("authorized_users")
+        snap = ref.get()
+        existing = snap.to_dict() if snap.exists else {}
+        roles = dict(existing.get("user_roles") or {})
+        roles[target] = norm_role
+        updated = {
+            **existing,
+            "user_roles": roles,
+            "updated_at": now_iso,
+            "updated_by": actor,
+        }
+        ref.set(updated, merge=True)
+        _allowed_emails_cache = None
+        return updated
 
     def add_allowed_email(
         self,
