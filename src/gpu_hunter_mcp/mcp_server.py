@@ -5,12 +5,27 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from gpu_hunter_mcp.auth_context import CURRENT_AUTH_EMAIL, CURRENT_CALL_SOURCE
-from gpu_hunter_mcp.background_worker import run_worker_tick, validate_mission_spec
+from gpu_hunter_mcp.background_worker import (
+    analyze_mission_with_ai as _analyze_mission_with_ai,
+    run_worker_tick,
+    validate_mission_spec,
+)
 from gpu_hunter_mcp.firestore_store import FirestoreStore, summarize_missions
 from gpu_hunter_mcp.gcp_collector import run_calendar_mode_check, run_gpu_hunt
 from gpu_hunter_mcp.local_mcp import (
     diagnose_capacity_blockers as _diagnose_capacity_blockers,
     recommend_gpu_architecture as _recommend_gpu_architecture,
+)
+from gpu_hunter_mcp.mcp_apps import (
+    MCP_APP_MIME_TYPE,
+    MISSIONS_APP_URI,
+    MISSIONS_PANE_TOOL_META,
+    MISSIONS_TOOL_META,
+    RESOURCE_META,
+    SCORECARD_APP_URI,
+    SCORECARD_TOOL_META,
+    build_missions_app_html,
+    build_scorecard_app_html,
 )
 from gpu_hunter_mcp.notifier import (
     detect_and_validate_chat_webhook_url,
@@ -67,7 +82,27 @@ def is_chat_approval_allowed() -> bool:
     return os.getenv("ALLOW_CHAT_APPROVAL", "true").strip().lower() != "false"
 
 
-@mcp.tool()
+@mcp.resource(
+    SCORECARD_APP_URI,
+    name="Capacity Hunter Scorecard",
+    mime_type=MCP_APP_MIME_TYPE,
+    meta=RESOURCE_META,
+)
+def scorecard_app_resource() -> str:
+    return build_scorecard_app_html()
+
+
+@mcp.resource(
+    MISSIONS_APP_URI,
+    name="Capacity Hunter Missions & Proposals",
+    mime_type=MCP_APP_MIME_TYPE,
+    meta=RESOURCE_META,
+)
+def missions_app_resource() -> str:
+    return build_missions_app_html()
+
+
+@mcp.tool(meta=SCORECARD_TOOL_META)
 def hunt_gpu_capacity(
     project_id: str = "",
     gpu_type: str = "nvidia-h100-80gb",
@@ -136,7 +171,7 @@ def check_future_capacity(
     )
 
 
-@mcp.tool()
+@mcp.tool(meta=SCORECARD_TOOL_META)
 def recommend_gpu_architecture(
     workload_type: Literal["inference", "lora", "qlora", "fine_tuning", "full_training", "cpu_memory", "analytics", "sap", "ray_head"] = "inference",
     model_params_b: float = 70.0,
@@ -165,7 +200,7 @@ def recommend_gpu_architecture(
     )
 
 
-@mcp.tool()
+@mcp.tool(meta=SCORECARD_TOOL_META)
 def diagnose_capacity_blockers(
     gpu_type: str = "nvidia-h100-80gb",
     gpu_count: int = 8,
@@ -235,7 +270,7 @@ def propose_gpu_provisioning(
     return created
 
 
-@mcp.tool()
+@mcp.tool(meta=MISSIONS_TOOL_META)
 def list_my_requests(owner_email: str = "", limit: int = 25) -> dict:
     """Lists GPU provisioning proposals and provisioned resources belonging strictly to the authenticated user."""
     resolved_owner = _effective_owner(owner_email)
@@ -502,7 +537,7 @@ def start_background_hunt(
     }
 
 
-@mcp.tool()
+@mcp.tool(meta=MISSIONS_PANE_TOOL_META)
 def list_background_hunts(
     status: str = "",
     owner_email: str = "",
@@ -632,6 +667,27 @@ def run_background_hunt_now(mission_id: str, owner_email: str = "") -> dict:
     result = run_worker_tick(store, mission_id=mission_id, owner_email=resolved_owner, force=True)
     mission = store.get_mission(mission_id=mission_id, owner_email=resolved_owner)
     return {"tick": result, "mission": mission}
+
+
+@mcp.tool(meta=MISSIONS_TOOL_META)
+def analyze_mission_with_ai(
+    mission_id: str,
+    notify_channels: bool = False,
+    owner_email: str = "",
+) -> dict:
+    """
+    Runs Vertex AI (Gemini Flash) escalation analysis on an existing background hunt mission,
+    diagnosing quota=0 vs stockout walls and recommending concrete GPU/Cloud TPU/CPU pivot options
+    with true VM hourly pricing. Set notify_channels=True to also push the advisory to Slack/Chat/Email.
+    """
+    resolved_owner = _effective_owner(owner_email)
+    store = get_firestore_store()
+    return _analyze_mission_with_ai(
+        store,
+        mission_id=mission_id,
+        owner_email=resolved_owner,
+        notify_channels=notify_channels,
+    )
 
 
 @mcp.tool()

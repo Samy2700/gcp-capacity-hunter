@@ -538,6 +538,29 @@ paths:
       responses:
         "200":
           description: OK
+  /api/missions/{mission_id}/ai-advise:
+    post:
+      summary: Run Vertex AI Gemini Escalation Analysis on Background Mission
+      operationId: apiMissionAiAdvise
+      parameters:
+        - name: mission_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
+    options:
+      summary: CORS preflight
+      operationId: apiMissionAiAdviseOptions
+      parameters:
+        - name: mission_id
+          in: path
+          required: true
+          type: string
+      responses:
+        "200":
+          description: OK
   /api/alerts:
     get:
       summary: List Email Notification Alerts

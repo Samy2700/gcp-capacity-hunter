@@ -31,10 +31,16 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 from gpu_hunter_mcp.catalog import GPU_CATALOG, GPUSpec, resolve_machine_shape
+from gpu_hunter_mcp.mcp_apps import (
+    MCP_APP_RESOURCES,
+    MISSIONS_PANE_TOOL_META,
+    MISSIONS_TOOL_META,
+    SCORECARD_TOOL_META,
+)
 from gpu_hunter_mcp.pricing import estimate_hourly_cost
 
 MCP_SERVER_NAME = "Capacity-Hunter"
-MCP_SERVER_VERSION = "2.2.0"
+MCP_SERVER_VERSION = "2.3.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 # Optional lazy hooks so local ADC mode works when google-cloud-compute is installed,
@@ -235,6 +241,12 @@ class CloudAgentClient:
                 pass
         except HTTPError as exc:
             if exc.code not in (301, 302, 303, 307, 308):
+                if exc.code == 401:
+                    raise RuntimeError(
+                        "Sign-in rejected (HTTP 401 — Connector Access Code invalid or rotated). "
+                        "Call connect_cloud_agent(base_url, owner_email, access_code) with your latest Access Code "
+                        "(or reconnect in the Capacity Hunter Side-Pane Tab 2)."
+                    ) from exc
                 raise RuntimeError(f"Sign-in failed (HTTP {exc.code}).") from exc
 
         cookie_val = ""
@@ -577,6 +589,7 @@ def recommend_gpu_architecture(
                 "est_dws_flex_hourly_usd": flex_hourly,
                 "cost_breakdown_ondemand": od_cost,
                 "cost_breakdown_spot": spot_cost,
+                "cost_breakdown_dws_flex": flex_cost,
                 "pricing_source": od_cost["pricing_source"],
                 "est_total_run_usd_spot": round(spot_hourly * dur, 2),
                 "est_total_run_usd_ondemand": round(od_hourly * dur, 2),
@@ -921,6 +934,19 @@ def run_background_hunt_now(mission_id: str) -> dict[str, Any]:
     return client.request("POST", f"/api/missions/{mission_id}/run-now")
 
 
+def analyze_mission_with_ai(mission_id: str, notify_channels: bool = False) -> dict[str, Any]:
+    """Runs Vertex AI (Gemini Flash) escalation analysis on a background hunt mission to diagnose blockers & suggest GPU/TPU pivots."""
+    client = CloudAgentClient()
+    if not client.is_connected:
+        return _not_connected_payload("analyze_mission_with_ai")
+    res = client.request(
+        "POST",
+        f"/api/missions/{mission_id}/ai-advise",
+        json_body={"notify_channels": notify_channels},
+    )
+    return res.get("result", res)
+
+
 def update_background_hunt(
     mission_id: str,
     action: str,
@@ -1151,6 +1177,22 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
         "handler": run_background_hunt_now,
     },
     {
+        "name": "analyze_mission_with_ai",
+        "description": (
+            "Runs Vertex AI (Gemini Flash) escalation analysis on a background hunt mission, diagnosing quota=0 vs stockout walls "
+            "and recommending concrete GPU/Cloud TPU/CPU pivots with live hourly pricing."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mission_id": {"type": "string"},
+                "notify_channels": {"type": "boolean", "default": False, "description": "Also push the AI pivot card to Slack/Google Chat/Email"},
+            },
+            "required": ["mission_id"],
+        },
+        "handler": analyze_mission_with_ai,
+    },
+    {
         "name": "update_background_hunt",
         "description": "Pauses, resumes, or cancels one of your background GPU hunting missions.",
         "inputSchema": {
@@ -1202,6 +1244,15 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
 
 _TOOL_MAP: dict[str, Callable[..., Any]] = {entry["name"]: entry["handler"] for entry in TOOL_REGISTRY}
 
+_TOOL_UI_META: dict[str, dict[str, Any]] = {
+    "recommend_gpu_architecture": SCORECARD_TOOL_META,
+    "hunt_gpu_capacity": SCORECARD_TOOL_META,
+    "diagnose_capacity_blockers": SCORECARD_TOOL_META,
+    "list_background_hunts": MISSIONS_PANE_TOOL_META,
+    "list_my_requests": MISSIONS_TOOL_META,
+    "analyze_mission_with_ai": MISSIONS_TOOL_META,
+}
+
 
 def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     """Processes a single MCP JSON-RPC 2.0 message and returns a response dict (or None for notifications)."""
@@ -1220,7 +1271,10 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
             "id": req_id,
             "result": {
                 "protocolVersion": proto,
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"listChanged": False},
+                },
                 "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
             },
         }
@@ -1229,18 +1283,55 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
-        tools = [
-            {
+        tools = []
+        for t in TOOL_REGISTRY:
+            item: dict[str, Any] = {
                 "name": t["name"],
                 "description": t["description"],
                 "inputSchema": t["inputSchema"],
             }
-            for t in TOOL_REGISTRY
-        ]
+            if t["name"] in _TOOL_UI_META:
+                item["_meta"] = _TOOL_UI_META[t["name"]]
+            tools.append(item)
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
     if method == "resources/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
+        resources = [
+            {
+                "uri": res["uri"],
+                "name": res["name"],
+                "description": res["description"],
+                "mimeType": res["mimeType"],
+                "_meta": res["meta"],
+            }
+            for res in MCP_APP_RESOURCES.values()
+        ]
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": resources}}
+
+    if method == "resources/read":
+        uri = str(params.get("uri") or "")
+        entry = MCP_APP_RESOURCES.get(uri)
+        if not entry:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32002, "message": f"Resource not found: {uri}"},
+            }
+        html = entry["builder"]()
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "contents": [
+                    {
+                        "uri": entry["uri"],
+                        "mimeType": entry["mimeType"],
+                        "text": html,
+                        "_meta": entry["meta"],
+                    }
+                ]
+            },
+        }
 
     if method == "prompts/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
@@ -1257,13 +1348,16 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
             }
         try:
             result = fn(**arguments)
+            call_res: dict[str, Any] = {
+                "content": [{"type": "text", "text": json.dumps(result, indent=2, default=str)}],
+                "isError": False,
+            }
+            if isinstance(result, dict):
+                call_res["structuredContent"] = result
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps(result, indent=2, default=str)}],
-                    "isError": False,
-                },
+                "result": call_res,
             }
         except Exception as exc:
             return {

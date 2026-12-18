@@ -20,6 +20,7 @@ RESEND_API_KEY_ARG=""
 SENDGRID_API_KEY_ARG=""
 EMAIL_SETUP="false"
 AUTO_APPROVE="false"
+AUTO_CONNECT_PLUGIN="false"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -97,6 +98,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --yes|-y)
       AUTO_APPROVE="true"
+      shift
+      ;;
+    --auto-connect)
+      AUTO_CONNECT_PLUGIN="true"
       shift
       ;;
     --email-setup)
@@ -1394,6 +1399,10 @@ if [[ "${ACCESS_MODE}" == "api_gateway" || "${ACCESS_MODE}" == "direct_oauth" ]]
     echo "     5. In the popup, enter your authorized email + the Connector Access Code above."
   fi
   echo ""
+  echo "  -> Connect to Google Antigravity (Plugin):"
+  echo "     Ask Antigravity: 'Connect Capacity Hunter to ${WEB_URL} with my email and access code'"
+  echo "     (Or pass --auto-connect to ./deploy.sh to link the Antigravity plugin automatically.)"
+  echo ""
   echo "  -> Forgot your URL or Access Code later? Run: ./deploy.sh --show-info"
 else
   echo "  Access Mode:       Strict Private IAM (Zero public endpoint)"
@@ -1408,3 +1417,34 @@ else
   echo "     ./connect_claude.sh ${CLOUD_RUN_URL}"
 fi
 echo "========================================================"
+
+if [[ "${AUTO_CONNECT_PLUGIN}" == "true" ]]; then
+  CFG_DIR="${CAPACITY_HUNTER_CONFIG_DIR:-${HOME}/.config/capacity-hunter}"
+  mkdir -p "${CFG_DIR}"
+  PRIMARY_OWNER="${AUTHORIZED_EMAILS_DISPLAY%%,*}"
+  PRIMARY_OWNER="$(echo "${PRIMARY_OWNER}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  CONNECT_BASE_URL="${API_GATEWAY_URL:-$CLOUD_RUN_URL}"
+  CONNECT_AUTH_TYPE="passcode"
+  if [[ "${ACCESS_MODE}" == "iam" ]]; then
+    CONNECT_AUTH_TYPE="iam"
+  fi
+  python3 - "${CFG_DIR}/cloud_connection.json" "${CONNECT_BASE_URL}" "${CONNECT_AUTH_TYPE}" "${PRIMARY_OWNER}" "${OAUTH_PASSCODE:-}" "${PROJECT_ID}" <<'PY'
+import json, os, pathlib, sys
+cfg_path, base_url, auth_type, owner, code, proj = sys.argv[1:7]
+payload = {
+    "base_url": base_url.rstrip("/"),
+    "auth_type": auth_type,
+    "owner_email": owner,
+    "access_code": code if auth_type == "passcode" else "",
+    "project_id": proj,
+    "session_cookie": "",
+}
+p = pathlib.Path(cfg_path)
+p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+try:
+    os.chmod(p, 0o600)
+except OSError:
+    pass
+print(f"Auto-connected Antigravity Plugin -> {p} ({payload['base_url']})")
+PY
+fi

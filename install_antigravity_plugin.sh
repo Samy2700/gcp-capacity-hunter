@@ -37,7 +37,7 @@ mkdir -p "${TARGET_DIR}"
 cp -R "${REPO_ROOT}/antigravity-plugin/." "${TARGET_DIR}/"
 rm -rf "${TARGET_DIR}/src"
 cp -R "${REPO_ROOT}/src" "${TARGET_DIR}/src"
-cp "${REPO_ROOT}/pyproject.toml" "${REPO_ROOT}/README.md" "${TARGET_DIR}/"
+cp "${REPO_ROOT}/pyproject.toml" "${TARGET_DIR}/"
 
 chmod +x "${TARGET_DIR}/bin/run_mcp.sh" "${TARGET_DIR}/sidecars/capacity_hunter_ui/run_sidecar.sh"
 chmod +x "${REPO_ROOT}/antigravity-plugin/bin/run_mcp.sh" "${REPO_ROOT}/antigravity-plugin/sidecars/capacity_hunter_ui/run_sidecar.sh"

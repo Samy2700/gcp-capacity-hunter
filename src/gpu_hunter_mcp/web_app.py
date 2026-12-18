@@ -690,6 +690,29 @@ async def api_run_mission_now(mission_id: str, request: Request) -> dict[str, An
         raise HTTPException(status_code=code, detail=f"Immediate mission probe failed: {msg}") from exc
 
 
+@app.post("/api/missions/{mission_id}/ai-advise")
+async def api_ai_advise_mission(mission_id: str, request: Request) -> dict[str, Any]:
+    """On-demand Vertex AI Gemini pivot diagnosis for a background hunt mission."""
+    owner = resolve_user_email(request)
+    notify_channels = False
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            notify_channels = bool(body.get("notify_channels", False))
+    except Exception:
+        pass
+    try:
+        result = await call_mcp_tool(
+            "analyze_mission_with_ai",
+            {"mission_id": mission_id, "notify_channels": notify_channels, "owner_email": owner},
+        )
+        return {"result": result}
+    except BaseException as exc:
+        msg = format_exception_chain(exc)
+        code = 403 if "different user" in msg else (404 if "not found" in msg.lower() else 500)
+        raise HTTPException(status_code=code, detail=f"AI mission analysis failed: {msg}") from exc
+
+
 @app.delete("/api/missions/{mission_id}")
 async def api_delete_mission(mission_id: str, request: Request) -> dict[str, Any]:
     owner = resolve_user_email(request)

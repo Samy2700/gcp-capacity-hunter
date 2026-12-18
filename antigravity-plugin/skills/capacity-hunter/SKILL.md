@@ -1,12 +1,13 @@
 ---
 name: capacity-hunter
 description: >-
-  Chat-first GCP GPU Capacity Advisor, live GPU availability finder, 7-day autonomous
-  background hunting agent, and workspace IaC patcher (Terraform, GKE YAML, Ray/SkyPilot,
-  gcloud scripts). Use whenever the user asks what GPU to use on GCP, how to size/budget
-  an LLM workload, where to find B200/H200/H100/A100/L4/T4 GPUs, hits
-  ZONE_RESOURCE_POOL_EXHAUSTED or quota=0 errors, wants a 7-day background hunt with
-  Slack/Chat/Email alerts, or wants to patch repo configs with a verified available zone.
+  Chat-first GCP GPU, Cloud TPU (v5e, v5p, v6e Trillium), and Large CPU/Memory Capacity
+  Advisor, live availability finder with Cloud Billing SKU pricing (Accelerator + vCPU + RAM),
+  7-day autonomous background hunting agent with Vertex AI Gemini escalations, and workspace
+  IaC patcher (Terraform, GKE YAML, Ray/SkyPilot, gcloud scripts). Use whenever the user asks
+  what GPU, TPU, or high-memory VM to use on GCP, how to size/budget an LLM or SAP/analytics
+  workload, hits ZONE_RESOURCE_POOL_EXHAUSTED or quota=0 errors, wants a 7-day background
+  hunt with Slack/Chat/Email alerts, or wants to patch repo configs with a verified available zone.
 ---
 
 # Capacity Hunter — Chat-First Agent Brain (Antigravity Plugin)
@@ -48,5 +49,8 @@ When the user asks to apply/patch their repo with a verified zone & shape (or cl
 ### Workflow 4: 7-Day Autonomous Background Hunting (Chat-First)
 1. Default to `action_mode="NOTIFY_AND_PROPOSE"` (**$0 spend** until explicit approval).
 2. For `AUTO_PROVISION`, require an explicit positive `max_hourly_usd` cap and explicit user confirmation in chat before passing `confirm_auto_provision=True`.
-3. Use `list_background_hunts`, `get_background_hunt_details`, `run_background_hunt_now`, `update_background_hunt`, and `configure_chat_webhook` to manage missions end-to-end in chat.
-4. If not connected yet, offer to call `connect_cloud_agent(base_url, owner_email, access_code)` directly in chat.
+3. Use `list_background_hunts`, `get_background_hunt_details`, `run_background_hunt_now`, `analyze_mission_with_ai` (Vertex AI Gemini pivot advisor), `update_background_hunt`, and `configure_chat_webhook` to manage missions end-to-end in chat.
+4. Interactive **MCP App** cards (`ui://capacity-hunter/scorecard.html` and `ui://capacity-hunter/missions.html`) render automatically inline in chat for external Google Antigravity, Jetski, and Claude users.
+5. If not connected yet, offer **two paths** directly in chat:
+   - **Enterprise (already deployed by Platform Admin):** Call `connect_cloud_agent(base_url, owner_email, access_code)` right in chat (5 seconds, zero local IAM needed).
+   - **Self-Serve / POC ("Deploy via Chat"):** Check `gcloud` + `terraform` availability; locate `./deploy.sh` (or clone `https://github.com/Samy2700/gcp-capacity-hunter.git` into `~/.cache/capacity-hunter-deploy`); confirm `project_id`, `region`, `email`, and `--read-only` vs `--live-provisioning` with the user; run `./deploy.sh --yes --auto-connect --project=<P> --region=<R> --users=<E> --read-only`; then verify `get_plugin_status()` shows `cloud_connected` and hand the user their ready-to-paste **Claude Connector URL** (`.../mcp`) too. If local `gcloud`/`terraform` is unavailable, give the 3-line Cloud Shell command instead.
