@@ -676,3 +676,21 @@ def test_web_api_governance_and_role_routes_exist() -> None:
     assert "/api/governance/status" in routes
     assert "/api/admin/allowed-users/role" in routes
     assert "get_enterprise_governance_status" in {t["name"] for t in local_mcp.TOOL_REGISTRY}
+
+
+def test_external_antigravity_vsix_extension_manifest_and_assets() -> None:
+    ext_dir = REPO_ROOT / "antigravity-extension"
+    pkg_path = ext_dir / "package.json"
+    assert pkg_path.is_file()
+    pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+    assert pkg["name"] == "capacity-hunter-antigravity"
+    assert pkg["main"] == "./src/extension.js"
+    assert pkg["contributes"]["viewsContainers"]["activitybar"][0]["id"] == "capacityHunter"
+    assert pkg["contributes"]["views"]["capacityHunter"][0]["type"] == "webview"
+    assert (ext_dir / "media" / "sidebar-icon.svg").is_file()
+    assert (ext_dir / "media" / "icon.png").is_file()
+    for rel in ("src/extension.js", "src/apiClient.js", "src/mcpInstaller.js", "src/webviewHtml.js", "test/extension.test.js"):
+        assert (ext_dir / rel).is_file()
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci-and-release.yml").read_text(encoding="utf-8")
+    assert "package-antigravity-vsix" in ci_text
+    assert "@vscode/vsce package" in ci_text
