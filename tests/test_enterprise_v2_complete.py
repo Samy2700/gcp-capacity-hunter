@@ -398,6 +398,11 @@ def test_rbac_four_eyes_and_org_hourly_burn_cap(monkeypatch: pytest.MonkeyPatch)
         "run_gpu_hunt",
         lambda **kw: {"top_options": [{"zone": "europe-west4-a", "quota_od_free": 16, "quota_spot_free": 16}]},
     )
+    monkeypatch.setattr(
+        provisioner,
+        "resolve_network_interface",
+        lambda project_id, region: {"network": "global/networks/default"},
+    )
 
     # 1. VIEWER cannot create a proposal
     t_auth = CURRENT_AUTH_EMAIL.set("viewer@co.com")
@@ -507,6 +512,11 @@ def test_enterprise_provisioning_profiles_gke_future_res_and_idle_detector(monke
         provisioner,
         "run_gpu_hunt",
         lambda **kw: {"top_options": [{"zone": "europe-west4-a", "quota_od_free": 16, "quota_spot_free": 16}]},
+    )
+    monkeypatch.setattr(
+        provisioner,
+        "resolve_network_interface",
+        lambda project_id, region: {"network": "global/networks/default"},
     )
     gke_prop = provisioner.build_provisioning_proposal(
         project_id="ent-proj",

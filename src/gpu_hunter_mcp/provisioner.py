@@ -28,7 +28,7 @@ def resolve_network_interface(project_id: str, region: str) -> dict[str, str]:
         networks = list(compute_v1.NetworksClient().list(project=project_id))
         if networks:
             return {"network": networks[0].self_link}
-    except GoogleAPIError:
+    except Exception:
         pass
     return {"network": "global/networks/default"}
 
