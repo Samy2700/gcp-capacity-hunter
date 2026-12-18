@@ -148,6 +148,9 @@ class StdlibCloudClient:
         self.owner_email = str(self.cfg.get("owner_email") or "").strip().lower()
         self.access_code = str(self.cfg.get("access_code") or "").strip()
         self.session_cookie = str(self.cfg.get("session_cookie") or "").strip()
+        self.oauth_client_id = str(self.cfg.get("oauth_client_id") or "").strip()
+        self.oauth_access_token = str(self.cfg.get("oauth_access_token") or "").strip()
+        self.oauth_refresh_token = str(self.cfg.get("oauth_refresh_token") or "").strip()
 
     @property
     def is_connected(self) -> bool:
@@ -209,6 +212,8 @@ class StdlibCloudClient:
             headers: dict[str, str] = {"Accept": "application/json"}
             if self.auth_type == "iam":
                 headers["Authorization"] = f"Bearer {_get_gcloud_id_token(self.base_url)}"
+            elif self.auth_type == "oauth_sso" and self.oauth_access_token:
+                headers["Authorization"] = f"Bearer {self.oauth_access_token}"
             elif self.session_cookie:
                 headers["Cookie"] = f"gpu_hunter_session={self.session_cookie}"
 
@@ -227,6 +232,29 @@ class StdlibCloudClient:
                 err_raw = exc.read().decode("utf-8", errors="replace")
                 if exc.code == 401 and self.auth_type == "passcode" and attempt == 1:
                     self._login_with_passcode()
+                    continue
+                if exc.code == 401 and self.auth_type == "oauth_sso" and attempt == 1 and self.oauth_refresh_token and self.oauth_client_id:
+                    form = urlencode(
+                        {
+                            "grant_type": "refresh_token",
+                            "refresh_token": self.oauth_refresh_token,
+                            "client_id": self.oauth_client_id,
+                        }
+                    ).encode("utf-8")
+                    tok_req = Request(
+                        f"{self.base_url}/oauth/token",
+                        data=form,
+                        method="POST",
+                        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                    )
+                    with build_opener().open(tok_req, timeout=20) as resp:
+                        toks = json.loads(resp.read().decode("utf-8"))
+                    self.oauth_access_token = str(toks.get("access_token") or "")
+                    self.oauth_refresh_token = str(toks.get("refresh_token") or self.oauth_refresh_token)
+                    updated = dict(self.cfg)
+                    updated["oauth_access_token"] = self.oauth_access_token
+                    updated["oauth_refresh_token"] = self.oauth_refresh_token
+                    save_cloud_config(updated)
                     continue
                 try:
                     err_json = json.loads(err_raw)

@@ -1,5 +1,8 @@
 from email.message import EmailMessage
+import hashlib
+import hmac
 import html
+import json
 import os
 import smtplib
 import ssl
@@ -352,8 +355,39 @@ def validate_slack_webhook_url(url: str) -> str:
     return clean
 
 
+def validate_teams_webhook_url(url: str) -> str:
+    """Validates a Microsoft Teams Incoming Webhook / Power Automate Workflow URL."""
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    parsed = urlparse(clean)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https":
+        raise ValueError("Microsoft Teams webhook URL must use https://.")
+    allowed_suffixes = (".webhook.office.com", ".logic.azure.com", ".api.powerplatform.com")
+    if not host.endswith(allowed_suffixes):
+        raise ValueError(
+            "Microsoft Teams webhook URL must be on *.webhook.office.com, *.logic.azure.com, or *.api.powerplatform.com."
+        )
+    return clean
+
+
+def validate_custom_webhook_url(url: str) -> str:
+    """Validates an HTTPS generic enterprise webhook URL (blocks localhost / metadata SSRF)."""
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    parsed = urlparse(clean)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https":
+        raise ValueError("Custom webhook URL must use https://.")
+    if not host or host in ("localhost", "127.0.0.1", "metadata.google.internal", "169.254.169.254") or host.startswith("10.") or host.startswith("192.168."):
+        raise ValueError("Custom webhook URL cannot target private/local/metadata addresses.")
+    return clean
+
+
 def detect_and_validate_chat_webhook_url(url: str) -> tuple[str, str]:
-    """Auto-detects and strictly validates a Slack or Google Chat Incoming Webhook URL."""
+    """Auto-detects and strictly validates a Slack, Google Chat, or Microsoft Teams Webhook URL."""
     clean = (url or "").strip()
     if not clean:
         return "none", ""
@@ -363,9 +397,12 @@ def detect_and_validate_chat_webhook_url(url: str) -> tuple[str, str]:
         return "slack", validate_slack_webhook_url(clean)
     if host == "chat.googleapis.com":
         return "google_chat", validate_google_chat_webhook_url(clean)
+    if host.endswith((".webhook.office.com", ".logic.azure.com", ".api.powerplatform.com")):
+        return "teams", validate_teams_webhook_url(clean)
     raise ValueError(
-        "Unsupported webhook URL. Paste a Slack webhook (https://hooks.slack.com/services/...) "
-        "or a Google Chat webhook (https://chat.googleapis.com/v1/spaces/...)."
+        "Unsupported webhook URL. Paste a Slack webhook (https://hooks.slack.com/services/...), "
+        "Google Chat webhook (https://chat.googleapis.com/v1/spaces/...), "
+        "or Microsoft Teams webhook (https://*.webhook.office.com/... or *.logic.azure.com/...)."
     )
 
 
@@ -417,10 +454,44 @@ def resolve_google_chat_webhook(store: Any | None, owner_email: str) -> tuple[st
     return "", "none"
 
 
+def resolve_teams_webhook(store: Any | None, owner_email: str) -> tuple[str, str]:
+    """Returns (webhook_url, source) checking user's Firestore settings first, then TEAMS_WEBHOOK_URL env var."""
+    if store is not None and hasattr(store, "get_user_notification_settings") and owner_email:
+        try:
+            settings = store.get_user_notification_settings(owner_email)
+            user_url = str(settings.get("teams_webhook_url") or "").strip()
+            if user_url:
+                return user_url, "user_settings"
+        except Exception:
+            pass
+    env_url = _env("TEAMS_WEBHOOK_URL")
+    if env_url:
+        return env_url, "server_env"
+    return "", "none"
+
+
+def resolve_custom_webhook(store: Any | None, owner_email: str) -> tuple[str, str, str]:
+    """Returns (webhook_url, hmac_secret, source) for optional HMAC-SHA256 signed webhooks."""
+    if store is not None and hasattr(store, "get_user_notification_settings") and owner_email:
+        try:
+            settings = store.get_user_notification_settings(owner_email)
+            user_url = str(settings.get("custom_webhook_url") or "").strip()
+            if user_url:
+                return user_url, str(settings.get("custom_webhook_secret") or "").strip(), "user_settings"
+        except Exception:
+            pass
+    env_url = _env("CUSTOM_WEBHOOK_URL")
+    if env_url:
+        return env_url, _env("CUSTOM_WEBHOOK_SECRET"), "server_env"
+    return "", "", "none"
+
+
 def get_notification_channels_status(store: Any | None, owner_email: str) -> dict[str, Any]:
-    """Returns safe non-secret status for Slack, Google Chat, and Email channels."""
+    """Returns safe non-secret status for Slack, Google Chat, Microsoft Teams, Custom Webhook, and Email channels."""
     slack_url, slack_source = resolve_slack_webhook(store, owner_email)
     gchat_url, gchat_source = resolve_google_chat_webhook(store, owner_email)
+    teams_url, teams_source = resolve_teams_webhook(store, owner_email)
+    custom_url, _, custom_source = resolve_custom_webhook(store, owner_email)
     email_cfg = get_email_config_status()
     return {
         "slack": {
@@ -441,6 +512,26 @@ def get_notification_channels_status(store: Any | None, owner_email: str) -> dic
                 f"Connected ({mask_webhook_url(gchat_url)})"
                 if gchat_url
                 else "Not connected yet — paste a Google Chat Space Incoming Webhook URL."
+            ),
+        },
+        "teams": {
+            "configured": bool(teams_url),
+            "source": teams_source,
+            "masked_url": mask_webhook_url(teams_url),
+            "detail": (
+                f"Connected ({mask_webhook_url(teams_url)})"
+                if teams_url
+                else "Not connected yet — paste a Microsoft Teams / Power Automate webhook URL."
+            ),
+        },
+        "custom_webhook": {
+            "configured": bool(custom_url),
+            "source": custom_source,
+            "masked_url": mask_webhook_url(custom_url),
+            "detail": (
+                f"Connected ({mask_webhook_url(custom_url)}, HMAC-SHA256 signed)"
+                if custom_url
+                else "Not configured."
             ),
         },
         "email": email_cfg,
@@ -764,6 +855,166 @@ def send_and_log_slack(
     return {**delivery, "notification": log_doc}
 
 
+def build_teams_adaptive_card(
+    *,
+    event_type: str,
+    headline: str,
+    summary: str,
+    facts: list[tuple[str, str]],
+    next_steps: list[str],
+) -> dict[str, Any]:
+    """Builds a Microsoft Teams Adaptive Card (v1.4) webhook payload."""
+    dash_url = _dashboard_url()
+    body: list[dict[str, Any]] = [
+        {"type": "TextBlock", "text": f"Capacity Hunter · {event_type.upper()}", "size": "Small", "isSubtle": True, "weight": "Bolder"},
+        {"type": "TextBlock", "text": headline, "size": "Medium", "weight": "Bolder", "wrap": True},
+        {"type": "TextBlock", "text": summary, "wrap": True},
+    ]
+    if facts:
+        body.append(
+            {
+                "type": "FactSet",
+                "facts": [{"title": str(k), "value": str(v)} for k, v in facts],
+            }
+        )
+    if next_steps:
+        body.append(
+            {
+                "type": "TextBlock",
+                "text": "Next Steps:\n" + "\n".join(f"- {s}" for s in next_steps),
+                "wrap": True,
+            }
+        )
+    actions = [{"type": "Action.OpenUrl", "title": "Open Capacity Hunter Dashboard", "url": dash_url}] if dash_url else []
+    return {
+        "type": "message",
+        "attachments": [
+            {
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "content": {
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "type": "AdaptiveCard",
+                    "version": "1.4",
+                    "body": body,
+                    "actions": actions,
+                },
+            }
+        ],
+    }
+
+
+def deliver_teams_card(
+    *,
+    webhook_url: str,
+    event_type: str,
+    headline: str,
+    summary: str,
+    facts: list[tuple[str, str]],
+    next_steps: list[str],
+) -> dict[str, Any]:
+    try:
+        valid_url = validate_teams_webhook_url(webhook_url)
+    except ValueError as exc:
+        return {"ok": False, "provider": "teams", "status": "FAILED", "error": str(exc)}
+    if not valid_url:
+        return {"ok": True, "provider": "teams", "status": "LOGGED_ONLY", "error": ""}
+    payload = build_teams_adaptive_card(
+        event_type=event_type,
+        headline=headline,
+        summary=summary,
+        facts=facts,
+        next_steps=next_steps,
+    )
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(valid_url, headers={"Content-Type": "application/json"}, json=payload)
+            if resp.status_code >= 400:
+                return {"ok": False, "provider": "teams", "status": "FAILED", "error": f"Teams HTTP {resp.status_code}: {resp.text[:250]}"}
+        return {"ok": True, "provider": "teams", "status": "SENT", "error": ""}
+    except Exception as exc:
+        return {"ok": False, "provider": "teams", "status": "FAILED", "error": str(exc)}
+
+
+def send_and_log_teams(
+    *,
+    store: Any,
+    owner_email: str,
+    webhook_url: str,
+    event_type: str,
+    headline: str,
+    summary: str,
+    facts: list[tuple[str, str]],
+    next_steps: list[str],
+    mission_id: str | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    subject, body_text, _ = build_email_content(
+        event_type=event_type, headline=headline, summary=summary, facts=facts, next_steps=next_steps
+    )
+    delivery = deliver_teams_card(
+        webhook_url=webhook_url, event_type=event_type, headline=headline, summary=summary, facts=facts, next_steps=next_steps
+    )
+    log_doc = store.save_notification_log({
+        "owner_email": owner_email.strip().lower(),
+        "to_email": mask_webhook_url(webhook_url) or owner_email.strip().lower(),
+        "mission_id": mission_id,
+        "request_id": request_id,
+        "channel": "teams",
+        "event_type": event_type.upper(),
+        "subject": subject,
+        "body_text": body_text,
+        "body_html": "",
+        "status": delivery["status"],
+        "provider": "teams",
+        "error": delivery.get("error", ""),
+    })
+    return {**delivery, "notification": log_doc}
+
+
+def deliver_signed_custom_webhook(
+    *,
+    webhook_url: str,
+    hmac_secret: str,
+    event_type: str,
+    headline: str,
+    summary: str,
+    facts: list[tuple[str, str]],
+    next_steps: list[str],
+    mission_id: str | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Delivers an HMAC-SHA256 signed JSON webhook (for PagerDuty, Jira, ServiceNow, or internal automation)."""
+    try:
+        valid_url = validate_custom_webhook_url(webhook_url)
+    except ValueError as exc:
+        return {"ok": False, "provider": "custom_webhook", "status": "FAILED", "error": str(exc)}
+    if not valid_url:
+        return {"ok": True, "provider": "custom_webhook", "status": "LOGGED_ONLY", "error": ""}
+    body_dict = {
+        "source": "capacity-hunter",
+        "event_type": event_type.upper(),
+        "headline": headline,
+        "summary": summary,
+        "facts": {str(k): str(v) for k, v in facts},
+        "next_steps": list(next_steps),
+        "mission_id": mission_id,
+        "request_id": request_id,
+    }
+    raw_bytes = json.dumps(body_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if hmac_secret:
+        sig = hmac.new(hmac_secret.encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()
+        headers["X-Capacity-Hunter-Signature"] = f"sha256={sig}"
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(valid_url, headers=headers, content=raw_bytes)
+            if resp.status_code >= 400:
+                return {"ok": False, "provider": "custom_webhook", "status": "FAILED", "error": f"Webhook HTTP {resp.status_code}"}
+        return {"ok": True, "provider": "custom_webhook", "status": "SENT", "error": ""}
+    except Exception as exc:
+        return {"ok": False, "provider": "custom_webhook", "status": "FAILED", "error": str(exc)}
+
+
 def send_and_log_notification(
     *,
     store: Any,
@@ -778,14 +1029,13 @@ def send_and_log_notification(
     request_id: str | None = None,
 ) -> dict[str, Any]:
     """
-    Unified multi-channel dispatcher for background hunt alerts:
-    1. If the user connected Slack, posts a rich Block Kit card to Slack.
-    2. If the user connected Google Chat, posts a rich Bot Card to Google Chat.
-    3. If an Email transport (Resend/SendGrid/SMTP) is configured, sends an Email too.
-    4. If none are configured yet, logs the formatted alert to Firestore (LOGGED_ONLY).
+    Unified multi-channel dispatcher for background hunt & FinOps idle alerts:
+    Slack, Google Chat, Microsoft Teams, HMAC-signed Custom Webhook, and Email/Firestore.
     """
     slack_url, _ = resolve_slack_webhook(store, owner_email)
     gchat_url, _ = resolve_google_chat_webhook(store, owner_email)
+    teams_url, _ = resolve_teams_webhook(store, owner_email)
+    custom_url, custom_secret, _ = resolve_custom_webhook(store, owner_email)
     email_cfg = get_email_config_status()
     results: list[dict[str, Any]] = []
 
@@ -821,7 +1071,51 @@ def send_and_log_notification(
             )
         )
 
-    if email_cfg["configured"] or (not slack_url and not gchat_url):
+    if teams_url:
+        results.append(
+            send_and_log_teams(
+                store=store,
+                owner_email=owner_email,
+                webhook_url=teams_url,
+                event_type=event_type,
+                headline=headline,
+                summary=summary,
+                facts=facts,
+                next_steps=next_steps,
+                mission_id=mission_id,
+                request_id=request_id,
+            )
+        )
+
+    if custom_url:
+        c_deliv = deliver_signed_custom_webhook(
+            webhook_url=custom_url,
+            hmac_secret=custom_secret,
+            event_type=event_type,
+            headline=headline,
+            summary=summary,
+            facts=facts,
+            next_steps=next_steps,
+            mission_id=mission_id,
+            request_id=request_id,
+        )
+        c_log = store.save_notification_log({
+            "owner_email": owner_email.strip().lower(),
+            "to_email": mask_webhook_url(custom_url),
+            "mission_id": mission_id,
+            "request_id": request_id,
+            "channel": "custom_webhook",
+            "event_type": event_type.upper(),
+            "subject": headline,
+            "body_text": summary,
+            "body_html": "",
+            "status": c_deliv["status"],
+            "provider": "custom_webhook",
+            "error": c_deliv.get("error", ""),
+        })
+        results.append({**c_deliv, "notification": c_log})
+
+    if email_cfg["configured"] or not results:
         results.append(
             send_and_log_email(
                 store=store,

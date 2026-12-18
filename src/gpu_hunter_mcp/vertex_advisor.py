@@ -250,7 +250,8 @@ def _call_vertex_gemini_json(
     system_instruction = (
         "You are Capacity Advisor, a Principal Google Cloud AI Infrastructure Architect inside an autonomous "
         "7-day GPU/TPU capacity hunting worker. Analyze the live mission telemetry (quotas, 48h stockouts, "
-        "Spot obtainability, Calendar Mode windows, and candidate fallback GPUs/Cloud TPUs with true VM hourly costs). "
+        "Spot obtainability, Calendar Mode windows, historical zone hit-rate memory by UTC hour if present, "
+        "and candidate fallback GPUs/Cloud TPUs with true VM hourly costs). "
         "Respond ONLY with valid JSON matching this exact schema: "
         '{"root_cause": "QUOTA_EXHAUSTED|REGIONAL_STOCKOUT|BUDGET_TOO_TIGHT|MIXED", '
         '"headline": "concise <=90 char alert title", '
@@ -330,6 +331,7 @@ def generate_escalation_advice(
     calendar_windows: list[dict[str, Any]] | None = None,
     *,
     trigger_reason: str = "on_demand",
+    historical_stats: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Generates an intelligent AI escalation advisory for a stuck or blocked mission.
@@ -382,6 +384,7 @@ def generate_escalation_advice(
         "trigger_reason": trigger_reason,
         "top_options": compact_opts,
         "calendar_windows": (calendar_windows or [])[:4],
+        "historical_zone_memory": (historical_stats or [])[:6],
         "candidate_fallbacks": deterministic["recommended_pivots"],
     }
 

@@ -44,7 +44,9 @@ locals {
     [
       "compute.googleapis.com",
       "tpu.googleapis.com",
+      "cloudquotas.googleapis.com",
       "cloudbilling.googleapis.com",
+      "monitoring.googleapis.com",
       "logging.googleapis.com",
       "firestore.googleapis.com",
       "run.googleapis.com",
@@ -66,6 +68,8 @@ locals {
     [
       "roles/compute.viewer",
       "roles/tpu.viewer",
+      "roles/cloudquotas.viewer",
+      "roles/monitoring.viewer",
       "roles/logging.viewer",
       "roles/datastore.user",
     ],
@@ -535,6 +539,30 @@ resource "google_cloud_run_v2_service" "gpu_hunter" {
       env {
         name  = "DEFAULT_USER_EMAIL"
         value = var.default_user_email
+      }
+      env {
+        name  = "ALLOWED_TARGET_PROJECTS"
+        value = var.allowed_target_projects
+      }
+      env {
+        name  = "ORG_MAX_HOURLY_USD"
+        value = tostring(var.org_max_hourly_usd)
+      }
+      env {
+        name  = "REQUIRE_PEER_APPROVAL_ABOVE_USD"
+        value = tostring(var.require_peer_approval_above_usd)
+      }
+      env {
+        name  = "SHARED_VPC_SUBNET"
+        value = var.shared_vpc_subnet
+      }
+      env {
+        name  = "DISABLE_EXTERNAL_IP"
+        value = var.disable_external_ip ? "true" : "false"
+      }
+      env {
+        name  = "FINOPS_REQUIRED_LABELS"
+        value = var.finops_required_labels
       }
 
       resources {

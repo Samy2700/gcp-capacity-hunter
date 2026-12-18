@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import os
 from typing import Any, Optional
 from urllib.parse import quote
 
@@ -53,7 +54,7 @@ def _fetch_stockouts_by_zone(project_id: str, lookback_hours: int = 48) -> dict[
 
 
 def _fetch_idle_reservations(project_id: str) -> dict[str, int]:
-    """Return idle GPU reservation counts keyed by 'zone:gpu_type'."""
+    """Return idle GPU reservation counts keyed by 'zone:gpu_type' (including Shared Reservations)."""
     idle: dict[str, int] = {}
     try:
         res_client = compute_v1.ReservationsClient()
@@ -68,14 +69,94 @@ def _fetch_idle_reservations(project_id: str) -> dict[str, int]:
                 avail = max(0, int(spec.count) - int(spec.in_use_count))
                 if avail <= 0:
                     continue
+                share_settings = getattr(r, "share_settings", None)
+                share_type = str(getattr(share_settings, "share_type", "") or "").upper()
+                is_shared = share_type == "SPECIFIC_PROJECTS"
                 props = getattr(spec, "instance_properties", None)
                 accels = getattr(props, "guest_accelerators", []) if props else []
                 for acc in accels:
                     key = f"{zone}:{acc.accelerator_type}"
                     idle[key] = idle.get(key, 0) + avail * int(acc.accelerator_count)
+                    if is_shared:
+                        idle[f"shared:{key}"] = idle.get(f"shared:{key}", 0) + avail * int(acc.accelerator_count)
     except Exception:
         pass
     return idle
+
+
+def _fetch_tpu_live_quotas(project_id: str) -> dict[str, dict[str, float]]:
+    """
+    Queries GCP Cloud Quotas API (cloudquotas.googleapis.com) for live per-zone Cloud TPU chip
+    quota limits (v6e Trillium, v5e, v5p). Returns {zone_or_region: {metric_name: free_limit}}.
+    Fails open with {} if cloudquotas.googleapis.com is not enabled yet.
+    """
+    try:
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        if not creds.valid or not creds.token:
+            creds.refresh(GoogleAuthRequest())
+        token = str(creds.token) if creds.token else ""
+    except Exception:
+        return {}
+    if not token:
+        return {}
+
+    url = f"https://cloudquotas.googleapis.com/v1/projects/{project_id}/locations/global/services/tpu.googleapis.com/quotaInfos"
+    quotas: dict[str, dict[str, float]] = {}
+    try:
+        resp = httpx.get(
+            url,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            params={"pageSize": "200"},
+            timeout=8.0,
+        )
+        if resp.status_code != 200:
+            return {}
+        data = resp.json()
+    except Exception:
+        return {}
+
+    for info in data.get("quotaInfos") or []:
+        qid = str(info.get("quotaId") or "").lower()
+        metric = str(info.get("metric") or "").lower()
+        joined = f"{qid} {metric}"
+        is_spot = "preemptible" in joined or "spot" in joined
+        mapped_metric = ""
+        if "v6e" in joined:
+            mapped_metric = "PREEMPTIBLE_TPU_V6E_CHIPS" if is_spot else "TPU_V6E_CHIPS"
+        elif "v5e" in joined or "v5lite" in joined:
+            mapped_metric = "PREEMPTIBLE_TPU_V5E_CHIPS" if is_spot else "TPU_V5E_CHIPS"
+        elif "v5p" in joined:
+            mapped_metric = "PREEMPTIBLE_TPU_V5P_CHIPS" if is_spot else "TPU_V5P_CHIPS"
+        if not mapped_metric:
+            continue
+        for dim_info in info.get("dimensionsInfos") or []:
+            dims = dim_info.get("dimensions") or {}
+            loc = str(dims.get("zone") or dims.get("region") or "global").strip()
+            details = dim_info.get("details") or {}
+            val = details.get("value")
+            if val is None:
+                continue
+            try:
+                limit_val = float(val)
+            except Exception:
+                continue
+            quotas.setdefault(loc, {})[mapped_metric] = max(quotas.get(loc, {}).get(mapped_metric, 0.0), limit_val)
+    return quotas
+
+
+def _build_quota_uplift_cli(project_id: str, region: str, zone: str, spec: GPUSpec, required_units: int) -> str:
+    if spec.resource_category == "TPU":
+        service = "tpu.googleapis.com"
+        dim_flag = f"--dimensions=zone={zone}"
+    else:
+        service = "compute.googleapis.com"
+        dim_flag = f"--dimensions=region={region}"
+    pref_id = f"ch-{spec.slug[:16]}-{region}".replace("_", "-")
+    return (
+        f"gcloud beta quotas preferences create {pref_id} "
+        f"--project={project_id} --service={service} --quota-id={spec.od_quota_metric} "
+        f"--preferred-value={required_units} {dim_flag}"
+    )
 
 
 def _get_compute_readonly_token() -> str | None:
@@ -375,9 +456,10 @@ def run_gpu_hunt(
                 for reg in regional_quotas:
                     zones_by_gpu[spec.slug].append(f"{reg}-a")
 
-    # 3. Fetch stockout logs & idle reservations
+    # 3. Fetch stockout logs, idle/shared reservations, and live TPU Cloud Quotas (when hunting TPUs)
     stockouts = _fetch_stockouts_by_zone(project_id)
     idle_res = _fetch_idle_reservations(project_id)
+    tpu_live_quotas = _fetch_tpu_live_quotas(project_id) if tpu_specs else {}
 
     # 3b. Query GCP Spot Capacity Advisor (compute/beta advice/capacity) on top candidate regions
     spot_advice: dict[str, dict[str, Any]] = {}
@@ -440,28 +522,45 @@ def run_gpu_hunt(
             sp_free = max(0.0, sp_lim - sp_use)
             zone_stockouts = stockouts.get(zone, 0)
             res_free = idle_res.get(f"{zone}:{spec.slug}", 0)
+            is_shared_res = idle_res.get(f"shared:{zone}:{spec.slug}", 0) >= required_units
             advice_entry = spot_advice.get(f"{zone}:{spec.slug}")
             spot_obtainability = advice_entry.get("obtainability") if advice_entry else None
             spot_est_uptime = advice_entry.get("estimated_uptime") if advice_entry else None
 
+            # Merge live Cloud Quotas API readings for TPUs if available
+            tpu_quota_checked = False
+            if spec.resource_category == "TPU" and tpu_live_quotas:
+                tq_zone = tpu_live_quotas.get(zone) or tpu_live_quotas.get(region) or tpu_live_quotas.get("global") or {}
+                if spec.od_quota_metric in tq_zone or spec.spot_quota_metric in tq_zone:
+                    tpu_quota_checked = True
+                    od_free = float(tq_zone.get(spec.od_quota_metric, 0.0))
+                    sp_free = float(tq_zone.get(spec.spot_quota_metric, 0.0))
+
             # Determine best consumption path
             if spec.resource_category == "TPU":
-                # Cloud TPU quotas are managed via tpu.googleapis.com (Queued Resources support Spot/DWS/On-Demand)
-                if consumption_model == "SPOT":
+                if tpu_quota_checked and od_free < required_units and sp_free < required_units:
+                    path = "QUOTA_INCREASE_NEEDED"
+                    approval_type = "Google Approval Required (TPU Quota)"
+                    score = 35
+                elif consumption_model == "SPOT" and (not tpu_quota_checked or sp_free >= required_units):
                     path = "SPOT"
                     approval_type = "Self-Service (Cloud TPU Queued Resource)"
                     score = 80
-                elif consumption_model == "ON_DEMAND":
+                elif consumption_model == "ON_DEMAND" and (not tpu_quota_checked or od_free >= required_units):
                     path = "ON_DEMAND"
                     approval_type = "Self-Service (Cloud TPU Queued Resource)"
-                    score = 84
+                    score = 88 if tpu_quota_checked else 84
+                elif tpu_quota_checked and od_free >= required_units:
+                    path = "ON_DEMAND"
+                    approval_type = "Self-Service (Cloud TPU Quota Ready)"
+                    score = 90
                 else:
                     path = "DWS_FLEX_START" if spec.supports_calendar_mode else "SPOT"
                     approval_type = "Self-Service (Cloud TPU Queued Resource)"
                     score = 82
             elif res_free >= required_units:
                 path = "RESERVATION"
-                approval_type = "Self-Service (Idle Reservation)"
+                approval_type = "Self-Service (Shared Reservation)" if is_shared_res else "Self-Service (Idle Reservation)"
                 score = 98
             elif consumption_model in ("ANY", "ON_DEMAND") and od_free >= required_units:
                 path = "ON_DEMAND"
@@ -496,6 +595,7 @@ def run_gpu_hunt(
                 egress_warning = None
 
             options.append({
+                "project_id": project_id,
                 "score": max(0, min(100, score)),
                 "region": region,
                 "zone": zone,
@@ -503,6 +603,7 @@ def run_gpu_hunt(
                 "gpu_display": spec.display_name,
                 "resource_category": spec.resource_category,
                 "is_fallback": is_fallback,
+                "is_shared_reservation": is_shared_res,
                 "machine_type": shape.machine_type,
                 "tpu_topology": shape.tpu_topology,
                 "gpus_per_vm": shape.gpus_per_vm,
@@ -515,6 +616,7 @@ def run_gpu_hunt(
                 "approval_type": approval_type,
                 "quota_od_free": od_free,
                 "quota_spot_free": sp_free,
+                "tpu_quota_live_checked": tpu_quota_checked,
                 "recent_stockouts_48h": zone_stockouts,
                 "spot_obtainability": spot_obtainability,
                 "spot_estimated_uptime": spot_est_uptime,
@@ -523,6 +625,7 @@ def run_gpu_hunt(
                 "cost_breakdown": cost_breakdown,
                 "egress_warning": egress_warning,
                 "cli_command": _build_cli_command(project_id, zone, spec, shape, path),
+                "quota_uplift_cli": _build_quota_uplift_cli(project_id, region, zone, spec, required_units),
                 "console_links": _build_console_links(project_id, region, zone, spec, shape),
             })
 
@@ -807,3 +910,136 @@ def run_calendar_mode_check(
         "regions_checked": target_regions,
         "results": results,
     }
+
+
+def get_configured_target_projects(primary_project: str = "") -> list[str]:
+    """Returns deduplicated target GCP projects from ALLOWED_TARGET_PROJECTS + primary_project."""
+    raw = os.getenv("ALLOWED_TARGET_PROJECTS", "").strip()
+    projects: list[str] = []
+    if primary_project.strip():
+        projects.append(primary_project.strip())
+    for item in raw.split(","):
+        p = item.strip()
+        if p and p not in projects:
+            projects.append(p)
+    default_p = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
+    if default_p and default_p not in projects:
+        projects.append(default_p)
+    return projects
+
+
+def run_multi_project_hunt(
+    project_ids: list[str],
+    gpu_type: str = "nvidia-h100-80gb",
+    gpu_count: int = 8,
+    consumption_model: str = "ANY",
+    geo_constraint: str = "GLOBAL",
+    allow_fallback: bool = True,
+    gcs_bucket_region: Optional[str] = None,
+    include_capacity_advice: bool = True,
+    include_all_options: bool = False,
+) -> dict[str, Any]:
+    """
+    Probes multiple GCP projects in parallel (up to 10 concurrently), merges and ranks all
+    zones/quotas/shared reservations across projects, and identifies the strongest project+zone.
+    """
+    clean_projects = []
+    for p in project_ids:
+        pid = str(p or "").strip()
+        if pid and pid not in clean_projects:
+            clean_projects.append(pid)
+    if not clean_projects:
+        raise ValueError("At least one GCP project_id is required for multi-project hunting.")
+    if len(clean_projects) == 1:
+        res = run_gpu_hunt(
+            project_id=clean_projects[0],
+            gpu_type=gpu_type,
+            gpu_count=gpu_count,
+            consumption_model=consumption_model,
+            geo_constraint=geo_constraint,
+            allow_fallback=allow_fallback,
+            gcs_bucket_region=gcs_bucket_region,
+            include_capacity_advice=include_capacity_advice,
+            include_all_options=include_all_options,
+        )
+        res["projects_probed"] = clean_projects
+        return res
+
+    combined_options: list[dict[str, Any]] = []
+    project_errors: dict[str, str] = {}
+    probed_spot_regions = 0
+    zones_scored = 0
+
+    def _probe_one(pid: str) -> tuple[str, dict[str, Any] | None, str | None]:
+        try:
+            r = run_gpu_hunt(
+                project_id=pid,
+                gpu_type=gpu_type,
+                gpu_count=gpu_count,
+                consumption_model=consumption_model,
+                geo_constraint=geo_constraint,
+                allow_fallback=allow_fallback,
+                gcs_bucket_region=gcs_bucket_region,
+                include_capacity_advice=include_capacity_advice,
+                include_all_options=True,
+            )
+            return pid, r, None
+        except Exception as exc:
+            return pid, None, str(exc)
+
+    with ThreadPoolExecutor(max_workers=min(10, len(clean_projects))) as pool:
+        for pid, res, err in pool.map(_probe_one, clean_projects):
+            if err or not res:
+                project_errors[pid] = err or "Unknown error"
+                continue
+            opts = res.get("all_options") or res.get("top_options") or []
+            for o in opts:
+                o.setdefault("project_id", pid)
+                combined_options.append(o)
+            sa = res.get("spot_advisor_summary") or {}
+            probed_spot_regions += int(sa.get("regions_probed") or 0)
+            zones_scored += int(sa.get("zones_scored") or 0)
+
+    combined_options.sort(key=lambda x: (-x["score"], x["est_hourly_usd"]))
+    top_options = combined_options[:15]
+    ready_self_serve = [o for o in top_options if str(o.get("approval_type") or "").startswith("Self-Service")]
+
+    if ready_self_serve:
+        best = ready_self_serve[0]
+        diagnosis = (
+            f"Multi-project hunt across {len(clean_projects)} projects: best self-service launch available in "
+            f"project '{best['project_id']}' — {best['total_gpus']}x {best['gpu_display']} ({best['vm_count']}x {best['machine_type']}) "
+            f"in {best['zone']} via {best['consumption_path']} (${float(best['est_hourly_usd']):.2f}/hr, score {best['score']})."
+        )
+    elif top_options:
+        diagnosis = (
+            f"Multi-project hunt across {len(clean_projects)} projects ({', '.join(clean_projects)}) found no immediate "
+            f"self-service quota for {gpu_count}x {gpu_type} under geo={geo_constraint}. Quota uplift or Calendar Mode required."
+        )
+    else:
+        diagnosis = f"No candidate zones found across {len(clean_projects)} projects for {gpu_type} ({geo_constraint})."
+
+    out: dict[str, Any] = {
+        "project_id": clean_projects[0],
+        "projects_probed": clean_projects,
+        "project_errors": project_errors,
+        "requested": {
+            "gpu_type": gpu_type,
+            "gpu_count": gpu_count,
+            "consumption_model": consumption_model,
+            "geo_constraint": geo_constraint,
+            "allow_fallback": allow_fallback,
+            "gcs_bucket_region": gcs_bucket_region,
+            "include_capacity_advice": include_capacity_advice,
+        },
+        "diagnosis": diagnosis,
+        "total_candidates_evaluated": len(combined_options),
+        "spot_advisor_summary": {
+            "regions_probed": probed_spot_regions,
+            "zones_scored": zones_scored,
+        },
+        "top_options": top_options,
+    }
+    if include_all_options:
+        out["all_options"] = combined_options
+    return out

@@ -21,6 +21,13 @@ SENDGRID_API_KEY_ARG=""
 EMAIL_SETUP="false"
 AUTO_APPROVE="false"
 AUTO_CONNECT_PLUGIN="false"
+PREBUILT_IMAGE_ARG=""
+USE_PREBUILT_IMAGE="false"
+TARGET_PROJECTS_ARG=""
+ORG_MAX_HOURLY_ARG="0"
+PEER_APPROVAL_ABOVE_ARG="0"
+SHARED_VPC_SUBNET_ARG=""
+DISABLE_EXTERNAL_IP_ARG="false"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -102,6 +109,62 @@ while [[ $# -gt 0 ]]; do
       ;;
     --auto-connect)
       AUTO_CONNECT_PLUGIN="true"
+      shift
+      ;;
+    --prebuilt-image)
+      USE_PREBUILT_IMAGE="true"
+      if [[ $# -ge 2 && "$2" != -* ]]; then
+        PREBUILT_IMAGE_ARG="$2"
+        shift 2
+      else
+        PREBUILT_IMAGE_ARG="ghcr.io/samy2700/gcp-capacity-hunter:latest"
+        shift
+      fi
+      ;;
+    --prebuilt-image=*)
+      USE_PREBUILT_IMAGE="true"
+      PREBUILT_IMAGE_ARG="${1#*=}"
+      shift
+      ;;
+    --build-from-source)
+      USE_PREBUILT_IMAGE="false"
+      PREBUILT_IMAGE_ARG=""
+      shift
+      ;;
+    --target-projects)
+      TARGET_PROJECTS_ARG="$2"
+      shift 2
+      ;;
+    --target-projects=*)
+      TARGET_PROJECTS_ARG="${1#*=}"
+      shift
+      ;;
+    --org-max-hourly-usd)
+      ORG_MAX_HOURLY_ARG="$2"
+      shift 2
+      ;;
+    --org-max-hourly-usd=*)
+      ORG_MAX_HOURLY_ARG="${1#*=}"
+      shift
+      ;;
+    --peer-approval-above-usd)
+      PEER_APPROVAL_ABOVE_ARG="$2"
+      shift 2
+      ;;
+    --peer-approval-above-usd=*)
+      PEER_APPROVAL_ABOVE_ARG="${1#*=}"
+      shift
+      ;;
+    --shared-vpc-subnet)
+      SHARED_VPC_SUBNET_ARG="$2"
+      shift 2
+      ;;
+    --shared-vpc-subnet=*)
+      SHARED_VPC_SUBNET_ARG="${1#*=}"
+      shift
+      ;;
+    --disable-external-ip)
+      DISABLE_EXTERNAL_IP_ARG="true"
       shift
       ;;
     --email-setup)
@@ -961,7 +1024,11 @@ PY
   fi
 fi
 
-IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/gpu-hunter/gpu-hunter-web-mcp:latest"
+if [[ "${USE_PREBUILT_IMAGE}" == "true" ]]; then
+  IMAGE_URI="${PREBUILT_IMAGE_ARG:-ghcr.io/samy2700/gcp-capacity-hunter:latest}"
+else
+  IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/gpu-hunter/gpu-hunter-web-mcp:latest"
+fi
 
 SA_ROLES_LIST="roles/compute.viewer, roles/logging.viewer, roles/datastore.user"
 if [[ "${ENABLE_LIVE}" == "true" ]]; then
@@ -1082,6 +1149,11 @@ build_tf_vars() {
     -var="email_from=${EMAIL_FROM_ARG}"
     -var="resend_api_key=${RESEND_API_KEY_ARG}"
     -var="sendgrid_api_key=${SENDGRID_API_KEY_ARG}"
+    -var="allowed_target_projects=${TARGET_PROJECTS_ARG}"
+    -var="org_max_hourly_usd=${ORG_MAX_HOURLY_ARG}"
+    -var="require_peer_approval_above_usd=${PEER_APPROVAL_ABOVE_ARG}"
+    -var="shared_vpc_subnet=${SHARED_VPC_SUBNET_ARG}"
+    -var="disable_external_ip=${DISABLE_EXTERNAL_IP_ARG}"
   )
 }
 build_tf_vars
@@ -1266,29 +1338,33 @@ terraform apply ${TF_APPROVE_ARGS[@]+"${TF_APPROVE_ARGS[@]}"} \
 popd >/dev/null
 
 echo ""
-echo "[Step 2/3] Building & pushing container image inside your project..."
-wait_for_artifact_registry
-if command -v docker >/dev/null 2>&1; then
-  gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-  if docker build -t "${IMAGE_URI}" .; then
-    if ! docker push "${IMAGE_URI}"; then
-      echo ""
-      echo "Initial docker push failed; waiting 5s for Artifact Registry propagation and retrying once..."
-      sleep 5
+if [[ "${USE_PREBUILT_IMAGE}" == "true" ]]; then
+  echo "[Step 2/3] Using pre-built container image (${IMAGE_URI}) — skipping Docker build & Cloud Build!"
+else
+  echo "[Step 2/3] Building & pushing container image inside your project..."
+  wait_for_artifact_registry
+  if command -v docker >/dev/null 2>&1; then
+    gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+    if docker build -t "${IMAGE_URI}" .; then
       if ! docker push "${IMAGE_URI}"; then
         echo ""
-        echo "Local docker push failed (this can happen in Cloud Shell)."
-        run_cloud_build_with_consent
+        echo "Initial docker push failed; waiting 5s for Artifact Registry propagation and retrying once..."
+        sleep 5
+        if ! docker push "${IMAGE_URI}"; then
+          echo ""
+          echo "Local docker push failed (this can happen in Cloud Shell)."
+          run_cloud_build_with_consent
+        fi
       fi
+    else
+      echo ""
+      echo "Local docker build failed; switching to remote build..."
+      run_cloud_build_with_consent
     fi
   else
-    echo ""
-    echo "Local docker build failed; switching to remote build..."
+    echo "Local docker CLI not found."
     run_cloud_build_with_consent
   fi
-else
-  echo "Local docker CLI not found."
-  run_cloud_build_with_consent
 fi
 
 echo ""

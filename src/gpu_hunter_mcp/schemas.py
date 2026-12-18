@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 
 class HuntRequest(BaseModel):
     project_id: str = Field(default="")
+    project_ids: list[str] = Field(default_factory=list)
     gpu_type: str = Field(default="nvidia-h100-80gb")
     gpu_count: int = Field(default=8, ge=1)
     consumption_model: Literal["ANY", "ON_DEMAND", "SPOT", "DWS_FLEX_START", "RESERVATION"] = "ANY"
@@ -30,7 +31,8 @@ class ProposeRequestInput(BaseModel):
     gpu_type: str = Field(..., min_length=1)
     gpu_count: int = Field(default=1, ge=1)
     provisioning_model: Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"] = "DWS_FLEX_START"
-    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE"] = "VM_INSTANCE"
+    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE", "GKE_NODE_POOL", "FUTURE_RESERVATION"] = "VM_INSTANCE"
+    cluster_name: str = Field(default="ai-cluster")
 
 
 class DeclineRequestInput(BaseModel):
@@ -41,8 +43,14 @@ class AllowedUserInput(BaseModel):
     email: str = Field(..., min_length=3, max_length=254)
 
 
+class UserRoleInput(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    role: Literal["VIEWER", "REQUESTER", "APPROVER", "ADMIN"]
+
+
 class StartBackgroundHuntInput(BaseModel):
     project_id: str = Field(default="")
+    project_ids: list[str] = Field(default_factory=list)
     gpu_type: str = Field(default="nvidia-h100-80gb")
     gpu_count: int = Field(default=8, ge=1)
     consumption_model: Literal["ANY", "ON_DEMAND", "SPOT", "DWS_FLEX_START", "RESERVATION"] = "ANY"
@@ -51,7 +59,7 @@ class StartBackgroundHuntInput(BaseModel):
     allow_fallback: bool = True
     gcs_bucket_region: Optional[str] = None
     action_mode: Literal["NOTIFY_ONLY", "NOTIFY_AND_PROPOSE", "AUTO_PROVISION"] = "NOTIFY_AND_PROPOSE"
-    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE"] = "VM_INSTANCE"
+    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE", "GKE_NODE_POOL", "FUTURE_RESERVATION"] = "VM_INSTANCE"
     provisioning_model: Optional[Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"]] = None
     max_hourly_usd: Optional[float] = Field(default=None, gt=0)
     min_spot_obtainability: float = Field(default=0.4, ge=0.0, le=1.0)
@@ -76,5 +84,6 @@ class TestEmailInput(BaseModel):
 
 class GoogleChatWebhookInput(BaseModel):
     webhook_url: str = Field(default="", max_length=2048)
-    channel: Literal["auto", "slack", "google_chat", "all"] = "auto"
+    channel: Literal["auto", "slack", "google_chat", "teams", "custom_webhook", "all"] = "auto"
+    webhook_secret: str = Field(default="", max_length=512)
     send_test: bool = True

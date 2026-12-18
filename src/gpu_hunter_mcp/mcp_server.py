@@ -11,7 +11,21 @@ from gpu_hunter_mcp.background_worker import (
     validate_mission_spec,
 )
 from gpu_hunter_mcp.firestore_store import FirestoreStore, summarize_missions
-from gpu_hunter_mcp.gcp_collector import run_calendar_mode_check, run_gpu_hunt
+from gpu_hunter_mcp.gcp_collector import (
+    get_configured_target_projects,
+    run_calendar_mode_check,
+    run_gpu_hunt,
+    run_multi_project_hunt,
+)
+from gpu_hunter_mcp.governance import (
+    check_approval_guardrails,
+    check_propose_allowed,
+    compute_org_active_hourly_burn,
+    get_org_max_hourly_usd,
+    get_peer_approval_threshold_usd,
+    get_provisioning_profile,
+    get_user_role,
+)
 from gpu_hunter_mcp.local_mcp import (
     diagnose_capacity_blockers as _diagnose_capacity_blockers,
     recommend_gpu_architecture as _recommend_gpu_architecture,
@@ -36,8 +50,10 @@ from gpu_hunter_mcp.notifier import (
     send_and_log_email,
     send_and_log_google_chat,
     send_and_log_slack,
+    send_and_log_teams,
     validate_google_chat_webhook_url,
     validate_slack_webhook_url,
+    validate_teams_webhook_url,
 )
 from gpu_hunter_mcp.provisioner import (
     build_provisioning_proposal,
@@ -112,11 +128,13 @@ def hunt_gpu_capacity(
     allow_fallback: bool = True,
     gcs_bucket_region: Optional[str] = None,
     include_capacity_advice: bool = True,
+    project_ids: Optional[list[str]] = None,
 ) -> dict:
     """
-    Inspects GCP Compute Engine / Cloud TPU zones, regional quotas, idle reservations,
-    48-hour Cloud Logging stockout events, Spot Capacity Advisor scores, and live Cloud Billing SKU pricing
-    (Accelerator + vCPU + RAM). Leave project_id empty to automatically use the deployed GCP project.
+    Inspects GCP Compute Engine / Cloud TPU zones, regional quotas, live TPU Cloud Quotas, idle & shared
+    reservations, 48-hour Cloud Logging stockout events, Spot Capacity Advisor scores, and live Cloud Billing
+    SKU pricing (Accelerator + vCPU + RAM + 1yr/3yr CUD). Pass project_ids=['proj-a','proj-b'] or ['ALL']
+    to probe multiple projects in parallel. Leave project_id empty to automatically use the deployed GCP project.
     Supported gpu_type values:
       GPUs: nvidia-b200, nvidia-h200-141gb, nvidia-h100-mega-80gb, nvidia-h100-80gb,
             nvidia-a100-80gb, nvidia-tesla-a100, nvidia-l4, nvidia-tesla-t4.
@@ -124,16 +142,36 @@ def hunt_gpu_capacity(
       Large CPU/Memory: c4-highmem-96, c3-highcpu-176, m3-ultramem-128, m3-megamem-64, n4-highmem-80.
     """
     resolved_project = _resolve_project_id(project_id)
-    result = run_gpu_hunt(
-        project_id=resolved_project,
-        gpu_type=gpu_type,
-        gpu_count=gpu_count,
-        consumption_model=consumption_model,
-        geo_constraint=geo_constraint,
-        allow_fallback=allow_fallback,
-        gcs_bucket_region=gcs_bucket_region,
-        include_capacity_advice=include_capacity_advice,
-    )
+    raw_pids = [str(p).strip() for p in (project_ids or []) if str(p).strip()]
+    if any(p.upper() == "ALL" for p in raw_pids):
+        target_projects = get_configured_target_projects(resolved_project)
+    elif raw_pids:
+        target_projects = raw_pids
+    else:
+        target_projects = [resolved_project]
+
+    if len(target_projects) > 1:
+        result = run_multi_project_hunt(
+            project_ids=target_projects,
+            gpu_type=gpu_type,
+            gpu_count=gpu_count,
+            consumption_model=consumption_model,
+            geo_constraint=geo_constraint,
+            allow_fallback=allow_fallback,
+            gcs_bucket_region=gcs_bucket_region,
+            include_capacity_advice=include_capacity_advice,
+        )
+    else:
+        result = run_gpu_hunt(
+            project_id=target_projects[0],
+            gpu_type=gpu_type,
+            gpu_count=gpu_count,
+            consumption_model=consumption_model,
+            geo_constraint=geo_constraint,
+            allow_fallback=allow_fallback,
+            gcs_bucket_region=gcs_bucket_region,
+            include_capacity_advice=include_capacity_advice,
+        )
     try:
         hunt_id = get_firestore_store().save_hunt(result)
         result["firestore_hunt_id"] = hunt_id
@@ -240,7 +278,8 @@ def propose_gpu_provisioning(
     project_id: str = "",
     gpu_count: int = 1,
     provisioning_model: Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"] = "DWS_FLEX_START",
-    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE"] = "VM_INSTANCE",
+    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE", "GKE_NODE_POOL", "FUTURE_RESERVATION"] = "VM_INSTANCE",
+    cluster_name: str = "ai-cluster",
     owner_email: str = "",
 ) -> dict:
     """
@@ -250,6 +289,9 @@ def propose_gpu_provisioning(
     """
     resolved_project = _resolve_project_id(project_id)
     resolved_owner = _effective_owner(owner_email)
+    ok_prop, role_or_err = check_propose_allowed(resolved_owner)
+    if not ok_prop:
+        raise PermissionError(role_or_err)
     proposal = build_provisioning_proposal(
         project_id=resolved_project,
         zone=zone,
@@ -258,6 +300,7 @@ def propose_gpu_provisioning(
         provisioning_model=provisioning_model,
         resource_kind=resource_kind,
         owner_email=resolved_owner,
+        cluster_name=cluster_name,
     )
     created = get_firestore_store().create_request(proposal)
     created["approval_guidance"] = (
@@ -314,6 +357,37 @@ def approve_gpu_request(
     store = get_firestore_store()
     call_source = CURRENT_CALL_SOURCE.get()
 
+    is_peer_approval = False
+    peer_threshold = get_peer_approval_threshold_usd()
+    try:
+        doc = store.get_request(request_id=request_id, owner_email=resolved_owner)
+    except PermissionError:
+        if peer_threshold > 0 and get_user_role(resolved_owner) in ("APPROVER", "ADMIN"):
+            candidate_doc = store.get_request(request_id=request_id, owner_email=None)
+            if (
+                candidate_doc
+                and candidate_doc.get("status") == "AWAITING_APPROVAL"
+                and float(candidate_doc.get("est_hourly_usd") or 0.0) > peer_threshold
+            ):
+                doc = candidate_doc
+                is_peer_approval = True
+            else:
+                raise
+        else:
+            raise
+
+    if not doc:
+        return {"approved": False, "error": f"Request '{request_id}' not found."}
+    if doc.get("status") != "AWAITING_APPROVAL":
+        return {
+            "approved": False,
+            "error": f"Request '{request_id}' cannot be approved from status '{doc.get('status')}'.",
+        }
+
+    ok_guard, guard_msg = check_approval_guardrails(store, doc, resolved_owner)
+    if not ok_guard:
+        return {"approved": False, "error": guard_msg}
+
     if call_source != "web_ui":
         if not is_chat_approval_allowed():
             return {
@@ -322,14 +396,6 @@ def approve_gpu_request(
                     "Chat approval is disabled by organization policy (ALLOW_CHAT_APPROVAL=false). "
                     "Open the Capacity Hunter Web Dashboard -> Tab 1 (My Proposals & Approvals) to click Accept."
                 ),
-            }
-        doc = store.get_request(request_id=request_id, owner_email=resolved_owner)
-        if not doc:
-            return {"approved": False, "error": f"Request '{request_id}' not found."}
-        if doc.get("status") != "AWAITING_APPROVAL":
-            return {
-                "approved": False,
-                "error": f"Request '{request_id}' cannot be approved from status '{doc.get('status')}'.",
             }
         expected_name = str(doc.get("gcp_resource_name") or "")
         if confirm_resource_name.strip() != expected_name:
@@ -353,7 +419,15 @@ def approve_gpu_request(
                 ),
             }
 
-    claimed = store.claim_for_provisioning(request_id=request_id, owner_email=resolved_owner)
+    if is_peer_approval:
+        claimed = store.claim_for_provisioning(
+            request_id=request_id,
+            owner_email=resolved_owner,
+            call_source=call_source,
+            allow_peer_approval=True,
+        )
+    else:
+        claimed = store.claim_for_provisioning(request_id=request_id, owner_email=resolved_owner)
     exec_res = execute_gcp_provisioning(claimed)
     if exec_res["ok"]:
         final_status = exec_res.get("status", "PROVISIONED")
@@ -417,7 +491,7 @@ def start_background_hunt(
     duration_days: int = 7,
     poll_interval_minutes: int = 5,
     action_mode: Literal["NOTIFY_ONLY", "NOTIFY_AND_PROPOSE", "AUTO_PROVISION"] = "NOTIFY_AND_PROPOSE",
-    resource_kind: Literal["VM_INSTANCE", "RESERVATION"] = "VM_INSTANCE",
+    resource_kind: Literal["VM_INSTANCE", "RESERVATION", "TPU_QUEUED_RESOURCE", "GKE_NODE_POOL", "FUTURE_RESERVATION"] = "VM_INSTANCE",
     provisioning_model: Optional[Literal["ON_DEMAND", "SPOT", "DWS_FLEX_START"]] = None,
     max_hourly_usd: Optional[float] = None,
     min_spot_obtainability: float = 0.4,
@@ -432,6 +506,7 @@ def start_background_hunt(
     notify_email: str = "",
     confirm_auto_provision: bool = False,
     project_id: str = "",
+    project_ids: Optional[list[str]] = None,
     owner_email: str = "",
 ) -> dict:
     """
@@ -446,6 +521,9 @@ def start_background_hunt(
     """
     resolved_project = _resolve_project_id(project_id)
     resolved_owner = _effective_owner(owner_email)
+    ok_prop, role_or_err = check_propose_allowed(resolved_owner)
+    if not ok_prop:
+        raise PermissionError(role_or_err)
     target_email = (notify_email or resolved_owner).strip().lower()
     call_source = CURRENT_CALL_SOURCE.get()
 
@@ -491,6 +569,7 @@ def start_background_hunt(
     mission = store.create_mission({
         "owner_email": resolved_owner,
         "project_id": resolved_project,
+        "project_ids": [str(p).strip() for p in (project_ids or []) if str(p).strip()],
         "gpu_type": gpu_type,
         "gpu_count": gpu_count,
         "consumption_model": consumption_model,
@@ -854,6 +933,94 @@ def configure_google_chat_notifications(
         "channel": "google_chat",
         "notification_channels": channels,
         "test_delivery": test_res,
+    }
+
+
+@mcp.tool()
+def configure_teams_notifications(
+    webhook_url: str = "",
+    send_test: bool = True,
+    owner_email: str = "",
+) -> dict:
+    """
+    Connects (or disconnects, if webhook_url is empty) a Microsoft Teams Incoming Webhook / Power Automate
+    Workflow URL so Capacity Hunter posts Adaptive Cards directly into your Teams channel.
+    """
+    resolved_owner = _effective_owner(owner_email)
+    store = get_firestore_store()
+    clean_url = validate_teams_webhook_url(webhook_url)
+    store.save_user_notification_settings(resolved_owner, teams_webhook_url=clean_url)
+    channels = get_notification_channels_status(store, resolved_owner)
+
+    if not clean_url:
+        return {
+            "configured": False,
+            "channel": "teams",
+            "disconnected": True,
+            "notification_channels": channels,
+        }
+
+    test_res: dict | None = None
+    if send_test:
+        test_res = send_and_log_teams(
+            store=store,
+            owner_email=resolved_owner,
+            webhook_url=clean_url,
+            event_type="TEST",
+            headline="Capacity Hunter Bot Connected to Microsoft Teams!",
+            summary="Your autonomous 7-day GPU/TPU hunting bot is now connected to this Microsoft Teams channel.",
+            facts=[
+                ("Account", resolved_owner),
+                ("Channel", "Microsoft Teams Adaptive Card"),
+                ("Status", "Ready to alert when GPUs/TPUs appear"),
+            ],
+            next_steps=[
+                "Start a 7-day background hunt in Antigravity, Claude, or the Web Dashboard.",
+            ],
+        )
+
+    return {
+        "configured": True,
+        "channel": "teams",
+        "notification_channels": channels,
+        "test_delivery": test_res,
+    }
+
+
+@mcp.tool()
+def get_enterprise_governance_status(owner_email: str = "") -> dict:
+    """
+    Returns your effective Enterprise RBAC role (VIEWER/REQUESTER/APPROVER/ADMIN), active org-wide hourly
+    FinOps burn vs ORG_MAX_HOURLY_USD, 4-eyes peer approval threshold, configured multi-project targets,
+    provisioning profile (Shared VPC/No-External-IP/FinOps labels), Vertex AI monthly self-cost telemetry,
+    and connected notification channels.
+    """
+    resolved_owner = _effective_owner(owner_email)
+    store = get_firestore_store()
+    burn = compute_org_active_hourly_burn(store)
+    org_cap = get_org_max_hourly_usd()
+    peer_threshold = get_peer_approval_threshold_usd()
+    vertex_usage = (
+        store.get_vertex_ai_usage_summary()
+        if hasattr(store, "get_vertex_ai_usage_summary")
+        else {"escalations_count": 0, "est_monthly_cost_usd": 0.0}
+    )
+    default_project = os.getenv("GOOGLE_CLOUD_PROJECT", "")
+    return {
+        "user_email": resolved_owner,
+        "role": get_user_role(resolved_owner),
+        "org_finops": {
+            "active_hourly_usd": burn["active_hourly_usd"],
+            "active_resource_count": burn["active_resource_count"],
+            "org_max_hourly_usd": org_cap,
+            "remaining_hourly_headroom_usd": round(max(0.0, org_cap - burn["active_hourly_usd"]), 2) if org_cap > 0 else None,
+            "peer_approval_above_usd": peer_threshold,
+            "four_eyes_enabled": peer_threshold > 0,
+        },
+        "target_projects": get_configured_target_projects(default_project),
+        "provisioning_profile": get_provisioning_profile(default_project),
+        "vertex_ai_usage": vertex_usage,
+        "notification_channels": get_notification_channels_status(store, resolved_owner),
     }
 
 

@@ -4,7 +4,16 @@ from typing import Any
 import uuid
 
 from gpu_hunter_mcp.catalog import GPU_CATALOG, resolve_machine_shape
-from gpu_hunter_mcp.gcp_collector import run_calendar_mode_check, run_gpu_hunt
+from gpu_hunter_mcp.gcp_collector import (
+    get_configured_target_projects,
+    run_calendar_mode_check,
+    run_gpu_hunt,
+    run_multi_project_hunt,
+)
+from gpu_hunter_mcp.governance import (
+    check_approval_guardrails,
+    detect_idle_provisioned_resources,
+)
 from gpu_hunter_mcp.notifier import send_and_log_notification
 from gpu_hunter_mcp.provisioner import (
     build_provisioning_proposal,
@@ -361,9 +370,10 @@ def _handle_auto_provision(
     for opt in candidates[:MAX_AUTO_PROVISION_ZONES_PER_TICK]:
         tried += 1
         zone = opt["zone"]
+        target_project = str(opt.get("project_id") or project_id)
         prov_model = _resolve_provisioning_model_for_option(mission, opt)
         proposal_payload = build_provisioning_proposal(
-            project_id=project_id,
+            project_id=target_project,
             zone=zone,
             gpu_type=opt["gpu_type"],
             gpu_count=int(mission.get("gpu_count") or opt.get("total_gpus") or 1),
@@ -373,6 +383,25 @@ def _handle_auto_provision(
         )
         if float(proposal_payload.get("est_hourly_usd") or 0.0) > float(max_hourly):
             continue
+
+        # Enforce org-wide hourly FinOps burn cap & RBAC guardrails before auto-provisioning
+        ok_guard, guard_reason = check_approval_guardrails(store, proposal_payload, owner)
+        if not ok_guard:
+            store.add_mission_event(
+                mission_id=mission_id,
+                owner_email=owner,
+                event_type="MATCH_FOUND",
+                summary=f"AUTO_PROVISION downgraded to NOTIFY_AND_PROPOSE ({guard_reason}).",
+                details={"reason": guard_reason},
+            )
+            return _handle_notify_and_propose(
+                store=store,
+                mission=mission,
+                best=opt,
+                now_dt=now_dt,
+                attempt_count=attempt_count,
+                downgrade_note=f"Auto-provision blocked by governance guardrail ({guard_reason}); created $0 proposal instead.",
+            )
 
         proposal_payload["mission_id"] = mission_id
         created_req = store.create_request(proposal_payload)
@@ -579,7 +608,7 @@ def _handle_notify_and_propose(
     mission_id = mission["mission_id"]
     owner = mission["owner_email"]
     notify_to = mission.get("notify_email") or owner
-    project_id = mission["project_id"]
+    project_id = str(best.get("project_id") or mission["project_id"])
     action_mode = str(mission.get("action_mode") or "NOTIFY_AND_PROPOSE").upper()
     zone = best["zone"]
     prov_model = _resolve_provisioning_model_for_option(mission, best)
@@ -748,21 +777,56 @@ def evaluate_mission_once(
         )
         return {"mission_id": mission_id, "outcome": "EXPIRED", "mission": updated, "notification": notif}
 
-    # 2. Live GCP capacity probe
+    # 2. Live GCP capacity probe (supports multi-project parallel probing when project_ids is configured)
     cooldowns = _prune_cooldown_zones(mission.get("cooldown_zones"), now_dt)
-    hunt = run_gpu_hunt(
-        project_id=mission["project_id"],
-        gpu_type=mission["gpu_type"],
-        gpu_count=int(mission.get("gpu_count") or 1),
-        consumption_model=mission.get("consumption_model") or "ANY",
-        geo_constraint=mission.get("geo_constraint") or "GLOBAL",
-        allow_fallback=bool(mission.get("allow_fallback", True)),
-        gcs_bucket_region=mission.get("gcs_bucket_region"),
-        include_capacity_advice=True,
-        include_all_options=True,
-    )
+    raw_pids = [str(p).strip() for p in (mission.get("project_ids") or []) if str(p).strip()]
+    if any(p.upper() == "ALL" for p in raw_pids):
+        target_projects = get_configured_target_projects(mission["project_id"])
+    elif raw_pids:
+        target_projects = raw_pids
+    else:
+        target_projects = [mission["project_id"]]
+
+    if len(target_projects) > 1:
+        hunt = run_multi_project_hunt(
+            project_ids=target_projects,
+            gpu_type=mission["gpu_type"],
+            gpu_count=int(mission.get("gpu_count") or 1),
+            consumption_model=mission.get("consumption_model") or "ANY",
+            geo_constraint=mission.get("geo_constraint") or "GLOBAL",
+            allow_fallback=bool(mission.get("allow_fallback", True)),
+            gcs_bucket_region=mission.get("gcs_bucket_region"),
+            include_capacity_advice=True,
+            include_all_options=True,
+        )
+    else:
+        hunt = run_gpu_hunt(
+            project_id=target_projects[0],
+            gpu_type=mission["gpu_type"],
+            gpu_count=int(mission.get("gpu_count") or 1),
+            consumption_model=mission.get("consumption_model") or "ANY",
+            geo_constraint=mission.get("geo_constraint") or "GLOBAL",
+            allow_fallback=bool(mission.get("allow_fallback", True)),
+            gcs_bucket_region=mission.get("gcs_bucket_region"),
+            include_capacity_advice=True,
+            include_all_options=True,
+        )
     all_options = hunt.get("all_options") or hunt.get("top_options") or []
     candidates = select_matching_candidates(mission, all_options, active_cooldowns=cooldowns)
+
+    # Record lightweight historical capacity memory rollup for predictive Vertex AI escalations
+    if all_options and hasattr(store, "record_zone_capacity_observation"):
+        top_obs = candidates[0] if candidates else all_options[0]
+        try:
+            store.record_zone_capacity_observation(
+                zone=str(top_obs.get("zone") or ""),
+                gpu_type=str(mission["gpu_type"]),
+                matched=bool(candidates),
+                score=int(top_obs.get("score") or 0),
+                utc_hour=now_dt.hour,
+            )
+        except Exception:
+            pass
 
     if candidates:
         action_mode = str(mission.get("action_mode") or "NOTIFY_AND_PROPOSE").upper()
@@ -893,12 +957,20 @@ def evaluate_mission_once(
         attempt_count=attempt_count,
     )
     if should_ai:
+        hist_stats = (
+            store.get_zone_capacity_history(str(mission["gpu_type"]))
+            if hasattr(store, "get_zone_capacity_history")
+            else []
+        )
         ai_advice = generate_escalation_advice(
             mission={**mission, "attempt_count": attempt_count},
             all_options=all_options,
             calendar_windows=calendar_windows,
             trigger_reason=ai_reason,
+            historical_stats=hist_stats,
         )
+        if str(ai_advice.get("advisor_source") or "").startswith("vertex_ai:") and hasattr(store, "record_vertex_ai_usage"):
+            store.record_vertex_ai_usage(str(ai_advice.get("advisor_source")), ai_reason)
         ai_headline, ai_summary, ai_facts, ai_steps = format_escalation_notification(mission, ai_advice)
         update_fields.update(
             {
@@ -974,12 +1046,20 @@ def analyze_mission_with_ai(
     )
     all_options = hunt.get("all_options") or hunt.get("top_options") or []
 
+    hist_stats = (
+        store.get_zone_capacity_history(str(mission["gpu_type"]))
+        if hasattr(store, "get_zone_capacity_history")
+        else []
+    )
     advice = generate_escalation_advice(
         mission=mission,
         all_options=all_options,
         calendar_windows=[],
         trigger_reason="on_demand",
+        historical_stats=hist_stats,
     )
+    if str(advice.get("advisor_source") or "").startswith("vertex_ai:") and hasattr(store, "record_vertex_ai_usage"):
+        store.record_vertex_ai_usage(str(advice.get("advisor_source")), "on_demand")
     store.update_mission(
         mission_id,
         {
@@ -1081,10 +1161,63 @@ def run_worker_tick(
             )
             errors.append({"mission_id": mid, "error": str(exc)})
 
+    idle_alerts: list[dict[str, Any]] = []
+    if not mission_id:
+        try:
+            idle_findings = detect_idle_provisioned_resources(store, now_dt=now_dt)
+            for finding in idle_findings:
+                f_owner = str(finding.get("owner_email") or "")
+                f_req_id = str(finding.get("request_id") or "")
+                if not f_owner:
+                    continue
+                util_pct = round(float(finding.get("avg_utilization") or 0.0) * 100.0, 1)
+                est_hr = float(finding.get("est_hourly_usd") or 0.0)
+                send_and_log_notification(
+                    store=store,
+                    owner_email=f_owner,
+                    to_email=f_owner,
+                    event_type="IDLE_ACCELERATOR",
+                    headline=(
+                        f"Idle Resource Alert: {finding.get('gcp_resource_name')} "
+                        f"({util_pct}% util, ${est_hr:.2f}/hr)"
+                    ),
+                    summary=(
+                        f"Your provisioned {finding.get('gpu_count')}x {finding.get('gpu_type')} VM "
+                        f"'{finding.get('gcp_resource_name')}' in {finding.get('zone')} averaged {util_pct}% "
+                        f"utilization over the last {finding.get('lookback_hours', 2)}h (~${est_hr * 24:.2f}/day burn)."
+                    ),
+                    facts=[
+                        ("Resource", str(finding.get("gcp_resource_name"))),
+                        ("Project / Zone", f"{finding.get('project_id')} / {finding.get('zone')}"),
+                        ("Avg Utilization", f"{util_pct}% (threshold: {int(float(finding.get('threshold', 0.05)) * 100)}%)"),
+                        ("Current Burn", f"${est_hr:.2f}/hr (~${est_hr * 24:.2f}/day)"),
+                    ],
+                    next_steps=[
+                        "Tear down this VM in Capacity Hunter Dashboard -> Tab 1 ('Teardown GCP & Delete') if your job finished.",
+                        "Or tell Antigravity/Claude: delete request " + f_req_id,
+                    ],
+                    request_id=f_req_id or None,
+                )
+                if f_req_id and hasattr(store, "update_request_status"):
+                    try:
+                        store.update_request_status(
+                            f_req_id,
+                            "PROVISIONED",
+                            extra={"last_idle_alert_at": now_dt.isoformat()},
+                            actor="idle_detector",
+                            note=f"Idle alert dispatched ({util_pct}% avg utilization)",
+                        )
+                    except Exception:
+                        pass
+                idle_alerts.append(finding)
+        except Exception:
+            pass
+
     return {
         "tick_id": tick_id,
         "timestamp": now_dt.isoformat(),
         "provisioning_sync": sync_summary,
+        "idle_alerts_sent": len(idle_alerts),
         "active_missions_seen": len(missions_to_check),
         "processed_count": len(processed),
         "skipped_count": skipped,
